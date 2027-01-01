@@ -1,9 +1,17 @@
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BudgetGuard {
     daily_run_limit: u32,
     runs_used: u32,
     daily_yen_limit: u32,
     yen_used: u32,
+    date_key: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,14 +25,103 @@ pub enum BudgetStatus {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PersistedBudget {
+    date_key: String,
+    runs_used: u32,
+    yen_used: u32,
+    daily_run_limit: u32,
+    daily_yen_limit: u32,
+}
+
 impl BudgetGuard {
     pub fn new(daily_run_limit: u32, daily_yen_limit: u32) -> Self {
+        Self::with_date(today_date_key(), daily_run_limit, daily_yen_limit)
+    }
+
+    pub fn with_date(
+        date_key: impl Into<String>,
+        daily_run_limit: u32,
+        daily_yen_limit: u32,
+    ) -> Self {
         Self {
             daily_run_limit,
             runs_used: 0,
             daily_yen_limit,
             yen_used: 0,
+            date_key: date_key.into(),
         }
+    }
+
+    /// 保存ファイルがあれば読み込み、無い・破損・不正時は安全な初期値で新規作成する。
+    pub fn load_or_new(path: &Path, daily_run_limit: u32, daily_yen_limit: u32) -> Self {
+        Self::load_or_new_for_date(path, daily_run_limit, daily_yen_limit, &today_date_key())
+    }
+
+    pub fn load_or_new_for_date(
+        path: &Path,
+        daily_run_limit: u32,
+        daily_yen_limit: u32,
+        today_key: &str,
+    ) -> Self {
+        let fallback = Self::with_date(today_key, daily_run_limit, daily_yen_limit);
+        let Ok(content) = fs::read_to_string(path) else {
+            return fallback;
+        };
+        let Some(persisted) = parse_budget_file(&content) else {
+            return fallback;
+        };
+        let mut guard = Self {
+            daily_run_limit: persisted.daily_run_limit,
+            runs_used: persisted.runs_used,
+            daily_yen_limit: persisted.daily_yen_limit,
+            yen_used: persisted.yen_used,
+            date_key: persisted.date_key,
+        };
+        guard.maybe_reset_for_date(today_key);
+        guard
+    }
+
+    /// 日付が変わっていたら利用回数・利用円額をリセットする。
+    pub fn maybe_reset_for_date(&mut self, today_key: &str) -> bool {
+        if self.date_key == today_key {
+            return false;
+        }
+        self.date_key = today_key.to_string();
+        self.runs_used = 0;
+        self.yen_used = 0;
+        true
+    }
+
+    /// 一時ファイルへ書いてから原子的に置き換える。
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        let content = format!(
+            "date={}\nruns_used={}\nyen_used={}\ndaily_run_limit={}\ndaily_yen_limit={}\n",
+            self.date_key,
+            self.runs_used,
+            self.yen_used,
+            self.daily_run_limit,
+            self.daily_yen_limit
+        );
+        let temp = temp_path_for(path)?;
+        let write_result = (|| -> io::Result<()> {
+            let mut file = fs::File::create(&temp)?;
+            file.write_all(content.as_bytes())?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&temp);
+            return Err(err);
+        }
+        if let Err(err) = fs::rename(&temp, path) {
+            let _ = fs::remove_file(&temp);
+            return Err(err);
+        }
+        Ok(())
     }
 
     pub fn check(&self, estimated_yen: u32) -> BudgetStatus {
@@ -57,11 +154,160 @@ impl BudgetGuard {
     pub fn remaining_yen(&self) -> u32 {
         self.daily_yen_limit.saturating_sub(self.yen_used)
     }
+
+    pub fn date_key(&self) -> &str {
+        &self.date_key
+    }
+
+    pub fn runs_used(&self) -> u32 {
+        self.runs_used
+    }
+
+    pub fn yen_used(&self) -> u32 {
+        self.yen_used
+    }
+
+    pub fn daily_run_limit(&self) -> u32 {
+        self.daily_run_limit
+    }
+
+    pub fn daily_yen_limit(&self) -> u32 {
+        self.daily_yen_limit
+    }
+}
+
+pub fn today_date_key() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    date_key_from_unix_secs(secs)
+}
+
+pub fn date_key_from_unix_secs(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let (year, month, day) = civil_from_days(days);
+    format!("{:04}-{:02}-{:02}", year, month, day)
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = if month <= 2 { year + 1 } else { year };
+    (year, month, day)
+}
+
+fn parse_budget_file(content: &str) -> Option<PersistedBudget> {
+    let mut date_key = None;
+    let mut runs_used = None;
+    let mut yen_used = None;
+    let mut daily_run_limit = None;
+    let mut daily_yen_limit = None;
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (key, value) = line.split_once('=')?;
+        let key = key.trim();
+        let value = value.trim();
+        match key {
+            "date" => date_key = Some(value.to_string()),
+            "runs_used" => runs_used = Some(value.parse::<u32>().ok()?),
+            "yen_used" => yen_used = Some(value.parse::<u32>().ok()?),
+            "daily_run_limit" => daily_run_limit = Some(value.parse::<u32>().ok()?),
+            "daily_yen_limit" => daily_yen_limit = Some(value.parse::<u32>().ok()?),
+            _ => return None,
+        }
+    }
+    let date_key = date_key?;
+    if !is_valid_date_key(&date_key) {
+        return None;
+    }
+    Some(PersistedBudget {
+        date_key,
+        runs_used: runs_used?,
+        yen_used: yen_used?,
+        daily_run_limit: daily_run_limit?,
+        daily_yen_limit: daily_yen_limit?,
+    })
+}
+
+pub fn is_valid_date_key(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return false;
+    }
+    if !bytes
+        .iter()
+        .enumerate()
+        .all(|(index, byte)| index == 4 || index == 7 || byte.is_ascii_digit())
+    {
+        return false;
+    }
+    let month = value[5..7].parse::<u32>().unwrap_or(0);
+    let day = value[8..10].parse::<u32>().unwrap_or(0);
+    (1..=12).contains(&month) && (1..=31).contains(&day)
+}
+
+fn temp_path_for(path: &Path) -> io::Result<PathBuf> {
+    let file_name = path.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "保存先のファイル名がありません",
+        )
+    })?;
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut temp_name = OsString::from(".");
+    temp_name.push(file_name);
+    temp_name.push(format!(".tmp-{}-{}-{}", std::process::id(), nanos, seq));
+    Ok(path.with_file_name(temp_name))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    struct TempBudgetLayout {
+        base: PathBuf,
+    }
+
+    impl TempBudgetLayout {
+        fn new() -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let base = std::env::temp_dir().join(format!(
+                "hako-guard-budget-test-{}-{}",
+                std::process::id(),
+                id
+            ));
+            fs::create_dir_all(&base).expect("create temp base");
+            Self { base }
+        }
+
+        fn path(&self, name: &str) -> PathBuf {
+            self.base.join(name)
+        }
+    }
+
+    impl Drop for TempBudgetLayout {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.base);
+        }
+    }
 
     #[test]
     fn enforces_run_and_cost_limits_fail_closed() {
@@ -74,5 +320,132 @@ mod tests {
         assert!(matches!(budget.check(70), BudgetStatus::Exhausted { .. }));
         budget.record_success(50);
         assert!(matches!(budget.check(1), BudgetStatus::Exhausted { .. }));
+    }
+
+    #[test]
+    fn date_key_conversion_is_calendar_correct() {
+        assert_eq!(date_key_from_unix_secs(0), "1970-01-01");
+        assert_eq!(date_key_from_unix_secs(946_684_800), "2000-01-01");
+        assert_eq!(date_key_from_unix_secs(1_798_761_600), "2027-01-01");
+        assert!(is_valid_date_key(&today_date_key()));
+        assert!(!is_valid_date_key("2027-13-01"));
+        assert!(!is_valid_date_key("2027-1-1"));
+        assert!(!is_valid_date_key("not-a-date"));
+    }
+
+    #[test]
+    fn save_and_load_roundtrip_persists_usage_and_limits() {
+        let layout = TempBudgetLayout::new();
+        let path = layout.path("budget.state");
+        let mut budget = BudgetGuard::with_date("2030-01-02", 2, 100);
+        budget.record_success(40);
+
+        budget.save(&path).unwrap();
+        let content = fs::read_to_string(&path).unwrap();
+        assert!(content.contains("date=2030-01-02"));
+        assert!(content.contains("runs_used=1"));
+        assert!(content.contains("yen_used=40"));
+        assert!(content.contains("daily_run_limit=2"));
+        assert!(content.contains("daily_yen_limit=100"));
+
+        let loaded = BudgetGuard::load_or_new_for_date(&path, 99, 999, "2030-01-02");
+        assert_eq!(loaded.date_key(), "2030-01-02");
+        assert_eq!(loaded.runs_used(), 1);
+        assert_eq!(loaded.yen_used(), 40);
+        assert_eq!(loaded.daily_run_limit(), 2);
+        assert_eq!(loaded.daily_yen_limit(), 100);
+        assert_eq!(loaded.remaining_runs(), 1);
+        assert_eq!(loaded.remaining_yen(), 60);
+    }
+
+    #[test]
+    fn load_resets_usage_when_date_changes() {
+        let layout = TempBudgetLayout::new();
+        let path = layout.path("budget.state");
+        let mut budget = BudgetGuard::with_date("2030-01-02", 2, 100);
+        budget.record_success(40);
+        budget.save(&path).unwrap();
+
+        let loaded = BudgetGuard::load_or_new_for_date(&path, 2, 100, "2030-01-03");
+        assert_eq!(loaded.date_key(), "2030-01-03");
+        assert_eq!(loaded.runs_used(), 0);
+        assert_eq!(loaded.yen_used(), 0);
+        assert_eq!(loaded.remaining_runs(), 2);
+        assert_eq!(loaded.remaining_yen(), 100);
+
+        let mut same_day = BudgetGuard::with_date("2030-01-02", 2, 100);
+        same_day.record_success(10);
+        assert!(!same_day.maybe_reset_for_date("2030-01-02"));
+        assert_eq!(same_day.runs_used(), 1);
+        assert!(same_day.maybe_reset_for_date("2030-01-03"));
+        assert_eq!(same_day.runs_used(), 0);
+    }
+
+    #[test]
+    fn load_falls_back_to_safe_default_when_file_is_missing_or_corrupt() {
+        let layout = TempBudgetLayout::new();
+        let missing = layout.path("missing.state");
+        let fresh = BudgetGuard::load_or_new_for_date(&missing, 3, 300, "2030-01-01");
+        assert_eq!(fresh.date_key(), "2030-01-01");
+        assert_eq!(fresh.runs_used(), 0);
+        assert_eq!(fresh.daily_run_limit(), 3);
+        assert_eq!(fresh.daily_yen_limit(), 300);
+
+        let corrupt_cases = [
+            "garbage without separators",
+            "date=2030-01-01\nruns_used=abc\nyen_used=0\ndaily_run_limit=3\ndaily_yen_limit=300\n",
+            "date=2030-01-01\nruns_used=1\nyen_used=0\ndaily_run_limit=3\n",
+            "date=2030-99-99\nruns_used=1\nyen_used=0\ndaily_run_limit=3\ndaily_yen_limit=300\n",
+            "date=2030-01-01\nruns_used=1\nyen_used=0\ndaily_run_limit=3\ndaily_yen_limit=300\nunknown=1\n",
+            "date=2030-01-01\nruns_used=1\nyen_used=0\ndaily_run_limit=3\ndaily_yen_limit=300\nfree money\n",
+        ];
+        for (index, case) in corrupt_cases.iter().enumerate() {
+            let path = layout.path(&format!("corrupt-{}.state", index));
+            fs::write(&path, case).unwrap();
+            let loaded = BudgetGuard::load_or_new_for_date(&path, 3, 300, "2030-01-01");
+            assert_eq!(loaded.date_key(), "2030-01-01", "case={index}");
+            assert_eq!(loaded.runs_used(), 0, "case={index}");
+            assert_eq!(loaded.daily_run_limit(), 3, "case={index}");
+            assert_eq!(loaded.daily_yen_limit(), 300, "case={index}");
+        }
+    }
+
+    #[test]
+    fn save_creates_parent_dirs_and_leaves_no_temp_files() {
+        let layout = TempBudgetLayout::new();
+        let path = layout.path("nested/dir/budget.state");
+        let mut budget = BudgetGuard::with_date("2030-01-02", 5, 500);
+        budget.record_success(25);
+        budget.save(&path).unwrap();
+        budget.record_success(75);
+        budget.save(&path).unwrap();
+
+        let loaded = BudgetGuard::load_or_new_for_date(&path, 5, 500, "2030-01-02");
+        assert_eq!(loaded.runs_used(), 2);
+        assert_eq!(loaded.yen_used(), 100);
+
+        let dir = path.parent().unwrap();
+        let entries: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["budget.state".to_string()]);
+    }
+
+    #[test]
+    fn load_or_new_uses_today_and_saved_limits() {
+        let layout = TempBudgetLayout::new();
+        let path = layout.path("budget.state");
+        let mut budget = BudgetGuard::new(2, 100);
+        budget.record_success(10);
+        budget.save(&path).unwrap();
+
+        let loaded = BudgetGuard::load_or_new(&path, 50, 5_000);
+        assert_eq!(loaded.date_key(), today_date_key());
+        assert_eq!(loaded.runs_used(), 1);
+        assert_eq!(loaded.yen_used(), 10);
+        assert_eq!(loaded.daily_run_limit(), 2);
+        assert_eq!(loaded.daily_yen_limit(), 100);
     }
 }
