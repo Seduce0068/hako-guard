@@ -7,11 +7,22 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::budget::BudgetGuard;
+use crate::escape_hatch::{
+    RecoveryChoice, RecoveryHandler, RecoveryState, TaskWatchdog, WatchdogState,
+    DEFAULT_TIMEOUT_SECS,
+};
 use crate::guard::{ActionKind, GuardDecision, PolicyGuard, SafetyPreset};
+use crate::inspector::{
+    ExecutionArtifact, FileChange, InspectionReport, InspectionVerdict, LocalHeuristicInspector,
+    ReadOnlyInspector,
+};
 use crate::snapshot;
 
 const MAX_REQUEST_BYTES: usize = 256 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+pub const BUDGET_STATE_FILE_NAME: &str = ".hako-budget.state";
+const INSPECTOR_ID: &str = "local-inspector";
+const DEFAULT_EXECUTOR_ID: &str = "workspace-executor";
 
 const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'";
 
@@ -38,17 +49,30 @@ pub struct AppState {
     pub budget: BudgetGuard,
     pub latest_snapshot: Option<PathBuf>,
     pub board: BoardState,
+    pub watchdog: TaskWatchdog,
+    pub recovery: RecoveryHandler,
+    pub last_inspector_summary: Option<String>,
+    pub last_inspector_verdict: Option<InspectionVerdict>,
 }
 
 impl AppState {
     pub fn new(workspace: &Path) -> Self {
         let guard = PolicyGuard::new(workspace, SafetyPreset::WorkspaceOnly);
+        let budget = BudgetGuard::load_or_new(
+            &guard.workspace_root().join(BUDGET_STATE_FILE_NAME),
+            20,
+            500,
+        );
         let latest_snapshot = find_latest_snapshot(guard.workspace_root());
         Self {
             guard,
-            budget: BudgetGuard::new(20, 500),
+            budget,
             latest_snapshot,
             board: BoardState::default(),
+            watchdog: TaskWatchdog::new(DEFAULT_TIMEOUT_SECS),
+            recovery: RecoveryHandler::new(),
+            last_inspector_summary: None,
+            last_inspector_verdict: None,
         }
     }
 }
@@ -137,29 +161,42 @@ impl HttpResponse {
 
 /// ローカル外部ガバナー用の最小 HTML を生成する（外部 CDN ゼロ・.innerHTML 不使用）。
 pub fn render_dashboard_html(guard: &PolicyGuard, budget: &BudgetGuard) -> String {
-    render_dashboard_values(
+    let board = BoardState::default();
+    render_dashboard_values(DashboardView {
         guard,
         budget,
-        &BoardState::default(),
-        None,
-        guard.is_estop_active(),
-    )
+        board: &board,
+        latest_snapshot: None,
+        estop: guard.is_estop_active(),
+        watchdog_label: "見守り中（問題ありません）",
+        recovery_label: "通常どおり",
+        inspector_summary: None,
+    })
 }
 
-fn render_dashboard_values(
-    guard: &PolicyGuard,
-    budget: &BudgetGuard,
-    board: &BoardState,
-    latest_snapshot: Option<&Path>,
+struct DashboardView<'a> {
+    guard: &'a PolicyGuard,
+    budget: &'a BudgetGuard,
+    board: &'a BoardState,
+    latest_snapshot: Option<&'a Path>,
     estop: bool,
-) -> String {
+    watchdog_label: &'a str,
+    recovery_label: &'a str,
+    inspector_summary: Option<&'a str>,
+}
+
+fn render_dashboard_values(view: DashboardView<'_>) -> String {
+    let guard = view.guard;
+    let budget = view.budget;
+    let board = view.board;
     let ws = escape_html(&guard.workspace_root().display().to_string());
-    let estop_label = if estop {
+    let estop_label = if view.estop {
         "緊急停止中"
     } else {
         "待機中（安全ガード有効）"
     };
-    let latest_label = latest_snapshot
+    let latest_label = view
+        .latest_snapshot
         .map(|path| escape_html(&path.display().to_string()))
         .unwrap_or_else(|| "まだありません".to_string());
     let template = r#"<!DOCTYPE html>
@@ -174,12 +211,16 @@ body { font-family: system-ui, sans-serif; max-width: 840px; margin: 24px auto; 
 .btn-stop { background: #dc2626; color: #fff; border: 0; padding: 10px 16px; border-radius: 8px; font-weight: 700; }
 .btn-undo { background: #0f172a; color: #fff; border: 0; padding: 10px 16px; border-radius: 8px; font-weight: 700; }
 .btn-preset { background: #e2e8f0; color: #0f172a; border: 0; padding: 8px 12px; border-radius: 8px; font-weight: 700; }
+.btn-recover { background: #fef3c7; color: #78350f; border: 0; padding: 8px 12px; border-radius: 8px; font-weight: 700; }
+.btn-inspect { background: #0f766e; color: #fff; border: 0; padding: 10px 16px; border-radius: 8px; font-weight: 700; }
 .card { background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 16px; margin-top: 16px; }
 .board { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-top: 16px; }
 .meta { font-size: 0.9rem; color: #475569; }
 .status { margin-top: 12px; min-height: 1.2em; }
 .status.error { color: #b91c1c; font-weight: 700; }
 .preset-row { display: flex; gap: 8px; flex-wrap: wrap; margin: 8px 0; }
+.progress { width: 100%; height: 14px; }
+.summary-box { white-space: pre-line; background: #f1f5f9; border-radius: 8px; padding: 10px; font-family: system-ui, sans-serif; }
 </style>
 </head>
 <body>
@@ -203,7 +244,6 @@ body { font-family: system-ui, sans-serif; max-width: 840px; margin: 24px auto; 
     <button class="btn-preset" type="button" data-preset="workspace_only">フォルダ内だけ</button>
     <button class="btn-preset" type="button" data-preset="external_with_confirm">確認付き外部送信</button>
   </div>
-  <p class="meta">本日の残り: あと <span id="remaining-runs">__RUNS__</span> 回 / 残り上限 <span id="remaining-yen">__YEN__</span> 円（エラー時は減りません）</p>
   <p class="meta">直近の復元ポイント: <span id="latest-snapshot">__LATEST__</span></p>
   <details>
     <summary>いま守られている 4 つの安全ルールを見る</summary>
@@ -214,6 +254,28 @@ body { font-family: system-ui, sans-serif; max-width: 840px; margin: 24px auto; 
       <li>パスワードや API キーなどの秘密情報を遮断します</li>
     </ul>
   </details>
+</div>
+
+<div class="card">
+  <h2>今日の利用枠と見守り</h2>
+  <p class="meta">今日の残り回数: <span id="remaining-runs">__RUNS__</span> / <span id="daily-run-limit">__RUN_LIMIT__</span> 回</p>
+  <progress class="progress" id="budget-runs-bar" max="__RUN_LIMIT_MAX__" value="__RUNS__"></progress>
+  <p class="meta">今日の残り金額: <span id="remaining-yen">__YEN__</span> / <span id="daily-yen-limit">__YEN_LIMIT__</span> 円</p>
+  <progress class="progress" id="budget-yen-bar" max="__YEN_LIMIT_MAX__" value="__YEN__"></progress>
+  <p class="meta">見守り状態: <span id="watchdog-state">__WATCHDOG__</span></p>
+  <p class="meta">いまの状態: <span id="recovery-state">__RECOVERY__</span></p>
+  <div class="preset-row">
+    <button class="btn-recover" type="button" data-recovery="retry">やり直す</button>
+    <button class="btn-recover" type="button" data-recovery="change_instruction">指示を変える</button>
+    <button class="btn-recover" type="button" data-recovery="restore_and_exit">元に戻して終了</button>
+  </div>
+</div>
+
+<div class="card">
+  <h2>変更の確認レポート</h2>
+  <p class="meta">最後に確認した変更の要約（3行）:</p>
+  <p class="summary-box" id="inspector-summary">__INSPECTOR_SUMMARY__</p>
+  <button class="btn-inspect" id="inspect-btn" type="button">変更を確認する</button>
 </div>
 
 <div class="board">
@@ -230,6 +292,13 @@ body { font-family: system-ui, sans-serif; max-width: 840px; margin: 24px auto; 
     workspace_only: "フォルダ内だけ",
     external_with_confirm: "確認付き外部送信"
   };
+  var recoveryLabels = {
+    active: "通常どおり",
+    auto_paused: "選んでください（やり直す / 指示を変える / 元に戻して終了）",
+    resumed: "やり直しています",
+    awaiting_instruction: "新しい指示を待っています",
+    restored_and_exited: "元に戻して終了しました"
+  };
   function byId(id) {
     return document.getElementById(id);
   }
@@ -238,6 +307,14 @@ body { font-family: system-ui, sans-serif; max-width: 840px; margin: 24px auto; 
     if (el) {
       el.textContent = value;
     }
+  }
+  function updateProgress(id, remaining, limit) {
+    var el = byId(id);
+    if (!el || typeof remaining !== "number" || typeof limit !== "number") {
+      return;
+    }
+    el.max = limit > 0 ? limit : 1;
+    el.value = remaining;
   }
   function showStatus(message, isError) {
     var el = byId("api-status");
@@ -255,10 +332,21 @@ body { font-family: system-ui, sans-serif; max-width: 840px; margin: 24px auto; 
     setText("current-preset", presetLabels[state.preset] || String(state.preset || ""));
     if (typeof state.remaining_runs === "number") {
       setText("remaining-runs", String(state.remaining_runs));
+      updateProgress("budget-runs-bar", state.remaining_runs, state.daily_run_limit);
     }
     if (typeof state.remaining_yen === "number") {
       setText("remaining-yen", String(state.remaining_yen));
+      updateProgress("budget-yen-bar", state.remaining_yen, state.daily_yen_limit);
     }
+    if (typeof state.daily_run_limit === "number") {
+      setText("daily-run-limit", String(state.daily_run_limit));
+    }
+    if (typeof state.daily_yen_limit === "number") {
+      setText("daily-yen-limit", String(state.daily_yen_limit));
+    }
+    setText("watchdog-state", state.watchdog_state === "auto_paused" ? "応答がないため一時停止中" : "見守り中（問題ありません）");
+    setText("recovery-state", recoveryLabels[state.recovery_state] || String(state.recovery_state || ""));
+    setText("inspector-summary", state.inspector_summary ? String(state.inspector_summary) : "まだ確認していません");
     setText("latest-snapshot", state.latest_snapshot ? String(state.latest_snapshot) : "まだありません");
     if (state.board && typeof state.board === "object") {
       setText("board-working", state.board.working || "");
@@ -314,11 +402,24 @@ body { font-family: system-ui, sans-serif; max-width: 840px; margin: 24px auto; 
       callAction("POST", "/api/restore", {}, "作業前の状態へ復元しました。");
     });
   }
+  var inspectBtn = byId("inspect-btn");
+  if (inspectBtn) {
+    inspectBtn.addEventListener("click", function () {
+      callAction("POST", "/api/inspect", {}, "変更を確認しました。");
+    });
+  }
   var presetButtons = document.querySelectorAll("[data-preset]");
   for (var i = 0; i < presetButtons.length; i += 1) {
     presetButtons[i].addEventListener("click", function (event) {
       var preset = event.currentTarget.getAttribute("data-preset");
       callAction("POST", "/api/preset", { preset: preset }, "安全レベルを切り替えました。");
+    });
+  }
+  var recoveryButtons = document.querySelectorAll("[data-recovery]");
+  for (var j = 0; j < recoveryButtons.length; j += 1) {
+    recoveryButtons[j].addEventListener("click", function (event) {
+      var choice = event.currentTarget.getAttribute("data-recovery");
+      callAction("POST", "/api/recovery", { choice: choice }, "選んだ方法で再開しました。");
     });
   }
   refreshState();
@@ -332,20 +433,57 @@ body { font-family: system-ui, sans-serif; max-width: 840px; margin: 24px auto; 
         .replace("__CURRENT_PRESET__", preset_display_label(guard.preset()))
         .replace("__RUNS__", &budget.remaining_runs().to_string())
         .replace("__YEN__", &budget.remaining_yen().to_string())
+        .replace("__RUN_LIMIT__", &budget.daily_run_limit().to_string())
+        .replace("__YEN_LIMIT__", &budget.daily_yen_limit().to_string())
+        .replace(
+            "__RUN_LIMIT_MAX__",
+            &budget.daily_run_limit().max(1).to_string(),
+        )
+        .replace(
+            "__YEN_LIMIT_MAX__",
+            &budget.daily_yen_limit().max(1).to_string(),
+        )
+        .replace("__WATCHDOG__", &escape_html(view.watchdog_label))
+        .replace("__RECOVERY__", &escape_html(view.recovery_label))
+        .replace(
+            "__INSPECTOR_SUMMARY__",
+            &escape_html(view.inspector_summary.unwrap_or("まだ確認していません")),
+        )
         .replace("__LATEST__", &latest_label)
         .replace("__BOARD_WORKING__", &escape_html(&board.working))
         .replace("__BOARD_REVIEWING__", &escape_html(&board.reviewing))
         .replace("__BOARD_WAITING__", &escape_html(&board.waiting_user))
 }
 
+fn watchdog_display_label(state: &AppState) -> &'static str {
+    if state.watchdog.is_auto_paused() {
+        "応答がないため一時停止中"
+    } else {
+        "見守り中（問題ありません）"
+    }
+}
+
+fn recovery_display_label(state: &AppState) -> &'static str {
+    match state.recovery.state() {
+        RecoveryState::Active => "通常どおり",
+        RecoveryState::AutoPaused => "選んでください（やり直す / 指示を変える / 元に戻して終了）",
+        RecoveryState::Resumed => "やり直しています",
+        RecoveryState::AwaitingInstruction => "新しい指示を待っています",
+        RecoveryState::RestoredAndExited => "元に戻して終了しました",
+    }
+}
+
 fn render_state_html(state: &AppState) -> String {
-    render_dashboard_values(
-        &state.guard,
-        &state.budget,
-        &state.board,
-        state.latest_snapshot.as_deref(),
-        state.guard.is_estop_active(),
-    )
+    render_dashboard_values(DashboardView {
+        guard: &state.guard,
+        budget: &state.budget,
+        board: &state.board,
+        latest_snapshot: state.latest_snapshot.as_deref(),
+        estop: state.guard.is_estop_active(),
+        watchdog_label: watchdog_display_label(state),
+        recovery_label: recovery_display_label(state),
+        inspector_summary: state.last_inspector_summary.as_deref(),
+    })
 }
 
 pub fn serve_local(workspace: &Path, port: u16) -> std::io::Result<()> {
@@ -481,7 +619,8 @@ pub fn handle_request(request: &HttpRequest, state: &SharedState) -> HttpRespons
     }
     match (request.method.as_str(), request.path.as_str()) {
         ("GET", "/") | ("GET", "/index.html") => {
-            let state = lock_state(state);
+            let mut state = lock_state(state);
+            sync_monitoring(&mut state);
             HttpResponse::html(render_state_html(&state))
         }
         ("GET", "/api/state") => {
@@ -492,11 +631,15 @@ pub fn handle_request(request: &HttpRequest, state: &SharedState) -> HttpRespons
         ("POST", "/api/estop") => handle_estop(request, state),
         ("POST", "/api/restore") => handle_restore(state),
         ("POST", "/api/check-impact") => handle_check_impact(request, state),
+        ("POST", "/api/recovery") => handle_recovery(request, state),
+        ("POST", "/api/inspect") => handle_inspect(request, state),
         (_, "/api/state")
         | (_, "/api/preset")
         | (_, "/api/estop")
         | (_, "/api/restore")
-        | (_, "/api/check-impact") => HttpResponse::error(405, "この HTTP メソッドは使えません。"),
+        | (_, "/api/check-impact")
+        | (_, "/api/recovery")
+        | (_, "/api/inspect") => HttpResponse::error(405, "この HTTP メソッドは使えません。"),
         _ => HttpResponse::error(404, "ページが見つかりません。"),
     }
 }
@@ -631,6 +774,232 @@ fn handle_check_impact(request: &HttpRequest, state: &SharedState) -> HttpRespon
     HttpResponse::json(200, decision_json(&decision))
 }
 
+fn handle_recovery(request: &HttpRequest, state: &SharedState) -> HttpResponse {
+    let choice = match parse_recovery_choice(&request.body) {
+        Ok(choice) => choice,
+        Err(message) => return HttpResponse::error(400, &message),
+    };
+    let mut state = lock_state(state);
+    sync_monitoring(&mut state);
+    if state.recovery.state() != RecoveryState::AutoPaused {
+        return HttpResponse::error(
+            409,
+            "いまは自動一時停止中ではないため、選んだ方法で再開できません。",
+        );
+    }
+    match state.recovery.apply(choice) {
+        Ok(_) => {
+            state.watchdog.heartbeat_now();
+            let label = choice.label();
+            let fields = [
+                (
+                    "recovery_choice",
+                    json_string(recovery_choice_token(choice)),
+                ),
+                ("recovery_label", json_string(label)),
+                (
+                    "message",
+                    json_string(&format!("「{}」を選びました。", label)),
+                ),
+            ];
+            HttpResponse::json(200, state_json(&mut state, &fields))
+        }
+        Err(err) => HttpResponse::error(409, &err.to_string()),
+    }
+}
+
+struct InspectOptions {
+    instruction: Option<String>,
+    executor_id: Option<String>,
+}
+
+fn handle_inspect(request: &HttpRequest, state: &SharedState) -> HttpResponse {
+    let options = match parse_inspect_options(&request.body) {
+        Ok(options) => options,
+        Err(message) => return HttpResponse::error(400, &message),
+    };
+    let mut state = lock_state(state);
+    refresh_latest_snapshot(&mut state);
+    let Some(snapshot_path) = state.latest_snapshot.clone() else {
+        return HttpResponse::error(400, "確認できるスナップショットがまだありません。");
+    };
+    let workspace = state.guard.workspace_root().to_path_buf();
+    let diff = match snapshot::diff_workspace_against_snapshot(&snapshot_path, &workspace) {
+        Ok(diff) => diff,
+        Err(err) => {
+            return HttpResponse::error(500, &format!("変更内容を確認できませんでした: {}", err));
+        }
+    };
+    let changed_count = diff.added.len() + diff.modified.len() + diff.deleted.len();
+    let report = if changed_count == 0 {
+        InspectionReport {
+            verdict: InspectionVerdict::Approved,
+            not_broken: true,
+            matches_instruction: true,
+            no_secrets: true,
+            reasons: Vec::new(),
+        }
+    } else {
+        let mut changes = Vec::new();
+        for relative in &diff.added {
+            changes.push(FileChange::new(
+                relative.to_string_lossy().into_owned(),
+                String::new(),
+                read_text_lossy(&workspace.join(relative)),
+            ));
+        }
+        for relative in &diff.modified {
+            changes.push(FileChange::new(
+                relative.to_string_lossy().into_owned(),
+                read_text_lossy(&snapshot_path.join(relative)),
+                read_text_lossy(&workspace.join(relative)),
+            ));
+        }
+        for relative in &diff.deleted {
+            changes.push(FileChange::new(
+                relative.to_string_lossy().into_owned(),
+                read_text_lossy(&snapshot_path.join(relative)),
+                String::new(),
+            ));
+        }
+        changes.sort_by(|a, b| a.path.cmp(&b.path));
+        let default_instruction = format!(
+            "{} を更新",
+            changes
+                .iter()
+                .map(|change| change.path.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        let instruction = options
+            .instruction
+            .filter(|instruction| !instruction.trim().is_empty())
+            .unwrap_or(default_instruction);
+        let executor_id = options
+            .executor_id
+            .unwrap_or_else(|| DEFAULT_EXECUTOR_ID.to_string());
+        let artifact = ExecutionArtifact::new(instruction, executor_id, changes);
+        let inspector = LocalHeuristicInspector::new(INSPECTOR_ID);
+        inspector.inspect(&artifact)
+    };
+    let summary = report.format_plain_summary();
+    state.last_inspector_summary = Some(summary.clone());
+    state.last_inspector_verdict = Some(report.verdict);
+    let summary_lines = summary
+        .lines()
+        .map(json_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let fields = [
+        ("summary", json_string(&summary)),
+        ("summary_lines", format!("[{}]", summary_lines)),
+        ("verdict", json_string(verdict_token(report.verdict))),
+        ("not_broken", report.not_broken.to_string()),
+        (
+            "matches_instruction",
+            report.matches_instruction.to_string(),
+        ),
+        ("no_secrets", report.no_secrets.to_string()),
+        ("changed_file_count", changed_count.to_string()),
+    ];
+    HttpResponse::json(200, state_json(&mut state, &fields))
+}
+
+fn read_text_lossy(path: &Path) -> String {
+    match fs::read(path) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(_) => String::new(),
+    }
+}
+
+fn parse_recovery_choice(body: &str) -> Result<RecoveryChoice, String> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Err("やり直し方法を指定してください。".to_string());
+    }
+    let token = if trimmed.starts_with('{') {
+        let value = parse_json(trimmed)?;
+        json_str(&value, &["choice", "recovery", "action", "kind"])
+            .ok_or_else(|| "choice を指定してください。".to_string())?
+    } else {
+        trimmed.trim_matches('"').to_string()
+    };
+    let normalized: String = token
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect();
+    match normalized.as_str() {
+        "retry" => Ok(RecoveryChoice::Retry),
+        "changeinstruction" => Ok(RecoveryChoice::ChangeInstruction),
+        "restoreandexit" => Ok(RecoveryChoice::RestoreAndExit),
+        _ => Err(
+            "使えない選択です。やり直す・指示を変える・元に戻して終了 のいずれかを指定してください。"
+                .to_string(),
+        ),
+    }
+}
+
+fn parse_inspect_options(body: &str) -> Result<InspectOptions, String> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Ok(InspectOptions {
+            instruction: None,
+            executor_id: None,
+        });
+    }
+    let value = parse_json(trimmed)?;
+    if value.as_object().is_none() {
+        return Err("確認の指定は JSON オブジェクトにしてください。".to_string());
+    }
+    Ok(InspectOptions {
+        instruction: json_str(&value, &["instruction", "user_instruction"]),
+        executor_id: json_str(&value, &["executor_id", "executor"]),
+    })
+}
+
+fn sync_monitoring(state: &mut AppState) {
+    let watchdog = state.watchdog.check_now();
+    if watchdog == WatchdogState::AutoPaused
+        && state.recovery.state() != RecoveryState::AutoPaused
+        && !state.recovery.state().is_terminal()
+    {
+        state.recovery.mark_auto_paused();
+    }
+}
+
+fn watchdog_state_token(state: WatchdogState) -> &'static str {
+    match state {
+        WatchdogState::Active => "active",
+        WatchdogState::AutoPaused => "auto_paused",
+    }
+}
+
+fn recovery_state_token(state: RecoveryState) -> &'static str {
+    match state {
+        RecoveryState::Active => "active",
+        RecoveryState::AutoPaused => "auto_paused",
+        RecoveryState::Resumed => "resumed",
+        RecoveryState::AwaitingInstruction => "awaiting_instruction",
+        RecoveryState::RestoredAndExited => "restored_and_exited",
+    }
+}
+
+fn recovery_choice_token(choice: RecoveryChoice) -> &'static str {
+    match choice {
+        RecoveryChoice::Retry => "retry",
+        RecoveryChoice::ChangeInstruction => "change_instruction",
+        RecoveryChoice::RestoreAndExit => "restore_and_exit",
+    }
+}
+
+fn verdict_token(verdict: InspectionVerdict) -> &'static str {
+    match verdict {
+        InspectionVerdict::Approved => "approved",
+        InspectionVerdict::Rejected => "rejected",
+    }
+}
+
 fn find_latest_snapshot(workspace: &Path) -> Option<PathBuf> {
     let root = workspace.join(".hako-snapshots");
     let entries = fs::read_dir(root).ok()?;
@@ -664,13 +1033,19 @@ fn find_latest_snapshot(workspace: &Path) -> Option<PathBuf> {
 }
 
 fn refresh_latest_snapshot(state: &mut AppState) {
-    let valid = state
-        .latest_snapshot
-        .as_ref()
-        .map(|path| path.is_dir())
-        .unwrap_or(false);
-    if !valid {
-        state.latest_snapshot = find_latest_snapshot(state.guard.workspace_root());
+    let workspace = state.guard.workspace_root().to_path_buf();
+    let discovered = find_latest_snapshot(&workspace);
+    let existing = state.latest_snapshot.as_ref().filter(|path| path.is_dir());
+    match existing {
+        None => state.latest_snapshot = discovered,
+        Some(existing) => {
+            if let Some(newest) = discovered {
+                let snapshot_root = workspace.join(".hako-snapshots");
+                if newest.as_path() != existing.as_path() && existing.starts_with(&snapshot_root) {
+                    state.latest_snapshot = Some(newest);
+                }
+            }
+        }
     }
 }
 
@@ -836,6 +1211,7 @@ fn decision_json(decision: &GuardDecision) -> String {
 }
 
 fn state_json(state: &mut AppState, extra: &[(&str, String)]) -> String {
+    sync_monitoring(state);
     refresh_latest_snapshot(state);
     let mut fields: Vec<(&str, String)> = Vec::new();
     fields.push(("ok", "true".to_string()));
@@ -844,6 +1220,47 @@ fn state_json(state: &mut AppState, extra: &[(&str, String)]) -> String {
     fields.push(("preset", json_string(preset_token(state.guard.preset()))));
     fields.push(("remaining_runs", state.budget.remaining_runs().to_string()));
     fields.push(("remaining_yen", state.budget.remaining_yen().to_string()));
+    fields.push((
+        "daily_run_limit",
+        state.budget.daily_run_limit().to_string(),
+    ));
+    fields.push((
+        "daily_yen_limit",
+        state.budget.daily_yen_limit().to_string(),
+    ));
+    fields.push(("budget_date", json_string(state.budget.date_key())));
+    fields.push((
+        "watchdog_state",
+        json_string(watchdog_state_token(state.watchdog.state())),
+    ));
+    fields.push((
+        "watchdog",
+        format!(
+            r#"{{"state":{},"auto_paused":{},"timeout_secs":{},"last_heartbeat_secs":{}}}"#,
+            json_string(watchdog_state_token(state.watchdog.state())),
+            state.watchdog.is_auto_paused(),
+            state.watchdog.timeout_secs(),
+            state.watchdog.last_heartbeat_secs()
+        ),
+    ));
+    fields.push((
+        "recovery_state",
+        json_string(recovery_state_token(state.recovery.state())),
+    ));
+    fields.push((
+        "inspector_summary",
+        match &state.last_inspector_summary {
+            Some(summary) => json_string(summary),
+            None => "null".to_string(),
+        },
+    ));
+    fields.push((
+        "inspector_verdict",
+        match state.last_inspector_verdict {
+            Some(verdict) => json_string(verdict_token(verdict)),
+            None => "null".to_string(),
+        },
+    ));
     fields.push((
         "latest_snapshot",
         match &state.latest_snapshot {
@@ -1578,6 +1995,8 @@ mod tests {
                 "/api/check-impact",
                 r#"{"action":"read","path":"note.txt"}"#,
             ),
+            ("/api/recovery", r#"{"choice":"retry"}"#),
+            ("/api/inspect", ""),
         ];
         for (path, body) in paths {
             let mut foreign_origin = local_request("POST", path, body);
@@ -1672,6 +2091,272 @@ mod tests {
         assert_eq!(request.body, r#"{"preset":"read_only"}"#);
         assert!(parse_http_request(b"GET / HTTP/1.1\r\n\r\n").is_ok());
         assert!(parse_http_request(b"broken").is_err());
+    }
+
+    #[test]
+    fn state_includes_budget_limits_watchdog_and_inspector_fields() {
+        let layout = UiTestLayout::new();
+        let state = new_shared_state(&layout.workspace());
+        let response = handle_request(&local_request("GET", "/api/state", ""), &state);
+        assert_eq!(response.status, 200);
+        assert!(response.body.contains("\"daily_run_limit\":20"));
+        assert!(response.body.contains("\"daily_yen_limit\":500"));
+        assert!(response.body.contains("\"watchdog_state\":\"active\""));
+        assert!(response.body.contains("\"recovery_state\":\"active\""));
+        assert!(response.body.contains("\"inspector_summary\":null"));
+        assert!(response.body.contains("\"inspector_verdict\":null"));
+
+        {
+            let mut st = state.lock().unwrap();
+            st.budget = BudgetGuard::with_date("2030-01-01", 3, 300);
+            st.budget.record_success(50);
+        }
+        let response = handle_request(&local_request("GET", "/api/state", ""), &state);
+        assert!(response.body.contains("\"remaining_runs\":2"));
+        assert!(response.body.contains("\"remaining_yen\":250"));
+        assert!(response.body.contains("\"daily_run_limit\":3"));
+        assert!(response.body.contains("\"daily_yen_limit\":300"));
+    }
+
+    #[test]
+    fn state_loads_persisted_budget_file() {
+        let layout = UiTestLayout::new();
+        let ws = layout.workspace();
+        let mut budget = BudgetGuard::new(5, 500);
+        budget.record_success(20);
+        budget.save(&ws.join(BUDGET_STATE_FILE_NAME)).unwrap();
+        let state = new_shared_state(&ws);
+        let response = handle_request(&local_request("GET", "/api/state", ""), &state);
+        assert_eq!(response.status, 200);
+        assert!(response.body.contains("\"remaining_runs\":4"));
+        assert!(response.body.contains("\"remaining_yen\":480"));
+        assert!(response.body.contains("\"daily_run_limit\":5"));
+        assert!(response.body.contains("\"daily_yen_limit\":500"));
+        assert!(response.body.contains("\"budget_date\":"));
+    }
+
+    #[test]
+    fn state_marks_watchdog_and_recovery_auto_paused_on_timeout() {
+        let layout = UiTestLayout::new();
+        let state = new_shared_state(&layout.workspace());
+        state.lock().unwrap().watchdog = TaskWatchdog::with_last_heartbeat(0, 60);
+        let response = handle_request(&local_request("GET", "/api/state", ""), &state);
+        assert_eq!(response.status, 200);
+        assert!(response.body.contains("\"watchdog_state\":\"auto_paused\""));
+        assert!(response.body.contains("\"recovery_state\":\"auto_paused\""));
+        assert!(response.body.contains("\"auto_paused\":true"));
+    }
+
+    #[test]
+    fn post_recovery_applies_three_choices_after_auto_pause() {
+        let layout = UiTestLayout::new();
+        let state = new_shared_state(&layout.workspace());
+
+        let not_paused = handle_request(
+            &local_request("POST", "/api/recovery", r#"{"choice":"retry"}"#),
+            &state,
+        );
+        assert_eq!(not_paused.status, 409);
+        assert!(not_paused.body.contains("\"ok\":false"));
+
+        for (choice, expected) in [
+            ("retry", "resumed"),
+            ("change_instruction", "awaiting_instruction"),
+            ("restore_and_exit", "restored_and_exited"),
+        ] {
+            state.lock().unwrap().watchdog = TaskWatchdog::with_last_heartbeat(0, 60);
+            let response = handle_request(
+                &local_request(
+                    "POST",
+                    "/api/recovery",
+                    &format!(r#"{{"choice":"{}"}}"#, choice),
+                ),
+                &state,
+            );
+            assert_eq!(response.status, 200, "choice={choice}");
+            assert!(
+                response
+                    .body
+                    .contains(&format!("\"recovery_state\":\"{}\"", expected)),
+                "body={}",
+                response.body
+            );
+            assert!(response.body.contains("\"watchdog_state\":\"active\""));
+            assert!(response.body.contains("\"ok\":true"));
+        }
+
+        let invalid = handle_request(
+            &local_request("POST", "/api/recovery", r#"{"choice":"explode"}"#),
+            &state,
+        );
+        assert_eq!(invalid.status, 400);
+        let bad_json = handle_request(&local_request("POST", "/api/recovery", "{"), &state);
+        assert_eq!(bad_json.status, 400);
+    }
+
+    #[test]
+    fn post_inspect_returns_plain_summary_for_snapshot_diff() {
+        let layout = UiTestLayout::new();
+        let ws = layout.workspace();
+        fs::write(ws.join("note.txt"), "old note").unwrap();
+        let rec = snapshot::create_snapshot(&ws, &ws.join(".hako-snapshots")).unwrap();
+        fs::write(ws.join("note.txt"), "new note content").unwrap();
+        fs::write(ws.join("added.txt"), "added content").unwrap();
+        let state = new_shared_state(&ws);
+        assert_eq!(
+            state.lock().unwrap().latest_snapshot.as_ref(),
+            Some(&rec.path)
+        );
+
+        let response = handle_request(&local_request("POST", "/api/inspect", ""), &state);
+        assert_eq!(response.status, 200);
+        assert!(response.body.contains("\"ok\":true"));
+        assert!(response.body.contains("\"verdict\":\"approved\""));
+        assert!(response.body.contains("\"inspector_verdict\":\"approved\""));
+        assert!(response.body.contains("\"not_broken\":true"));
+        assert!(response.body.contains("\"matches_instruction\":true"));
+        assert!(response.body.contains("\"no_secrets\":true"));
+        assert!(response.body.contains("\"changed_file_count\":2"));
+        assert!(response.body.contains("壊していない"));
+        assert!(response.body.contains("指示通り"));
+        assert!(response.body.contains("秘密なし"));
+        assert!(response.body.contains("\\n"));
+        let summary = state
+            .lock()
+            .unwrap()
+            .last_inspector_summary
+            .clone()
+            .unwrap();
+        assert!(summary.lines().count() <= 3);
+        assert_eq!(
+            state.lock().unwrap().last_inspector_verdict,
+            Some(InspectionVerdict::Approved)
+        );
+
+        let state_response = handle_request(&local_request("GET", "/api/state", ""), &state);
+        assert!(state_response
+            .body
+            .contains("\"inspector_verdict\":\"approved\""));
+        assert!(state_response.body.contains("壊していない"));
+    }
+
+    #[test]
+    fn post_inspect_detects_secret_mismatch_and_self_approval() {
+        let layout = UiTestLayout::new();
+        let ws = layout.workspace();
+        fs::write(ws.join("note.txt"), "clean").unwrap();
+        snapshot::create_snapshot(&ws, &ws.join(".hako-snapshots")).unwrap();
+        let state = new_shared_state(&ws);
+
+        fs::write(ws.join("note.txt"), "token ghp_1234567890abcdef").unwrap();
+        let secret = handle_request(&local_request("POST", "/api/inspect", ""), &state);
+        assert_eq!(secret.status, 200);
+        assert!(secret.body.contains("\"verdict\":\"rejected\""));
+        assert!(secret.body.contains("\"no_secrets\":false"));
+        assert!(secret.body.contains("秘密なし=NG"));
+
+        fs::write(ws.join("note.txt"), "totally clean content").unwrap();
+        let mismatch = handle_request(
+            &local_request(
+                "POST",
+                "/api/inspect",
+                r#"{"instruction":"completely unrelated zebra topic"}"#,
+            ),
+            &state,
+        );
+        assert!(mismatch.body.contains("\"matches_instruction\":false"));
+        assert!(mismatch.body.contains("\"verdict\":\"rejected\""));
+
+        let self_approval = handle_request(
+            &local_request(
+                "POST",
+                "/api/inspect",
+                r#"{"executor_id":"local-inspector"}"#,
+            ),
+            &state,
+        );
+        assert!(self_approval.body.contains("\"verdict\":\"rejected\""));
+        assert!(self_approval.body.contains("自己承認"));
+
+        let bad_json = handle_request(&local_request("POST", "/api/inspect", "{"), &state);
+        assert_eq!(bad_json.status, 400);
+    }
+
+    #[test]
+    fn post_inspect_uses_newest_snapshot() {
+        let layout = UiTestLayout::new();
+        let ws = layout.workspace();
+        fs::write(ws.join("note.txt"), "v1").unwrap();
+        snapshot::create_snapshot(&ws, &ws.join(".hako-snapshots")).unwrap();
+        let state = new_shared_state(&ws);
+        fs::write(ws.join("note.txt"), "v2").unwrap();
+        snapshot::create_snapshot(&ws, &ws.join(".hako-snapshots")).unwrap();
+        fs::write(ws.join("note.txt"), "v3").unwrap();
+        let response = handle_request(&local_request("POST", "/api/inspect", ""), &state);
+        assert_eq!(response.status, 200);
+        assert!(response.body.contains("\"changed_file_count\":1"));
+        assert!(response.body.contains("\"verdict\":\"approved\""));
+    }
+
+    #[test]
+    fn post_inspect_without_snapshot_or_diff_handles_safely() {
+        let layout = UiTestLayout::new();
+        let ws = layout.workspace();
+        let state = new_shared_state(&ws);
+        let missing = handle_request(&local_request("POST", "/api/inspect", ""), &state);
+        assert_eq!(missing.status, 400);
+        assert!(missing.body.contains("\"ok\":false"));
+        assert!(missing.body.contains("\"error\":"));
+
+        snapshot::create_snapshot(&ws, &ws.join(".hako-snapshots")).unwrap();
+        let empty = handle_request(&local_request("POST", "/api/inspect", "{}"), &state);
+        assert_eq!(empty.status, 200);
+        assert!(empty.body.contains("\"verdict\":\"approved\""));
+        assert!(empty.body.contains("\"changed_file_count\":0"));
+    }
+
+    #[test]
+    fn dashboard_shows_budget_watchdog_inspector_and_escapes_content() {
+        let layout = UiTestLayout::new();
+        let state = new_shared_state(&layout.workspace());
+        {
+            let mut st = state.lock().unwrap();
+            st.last_inspector_summary = Some("<script>alert(1)</script>\n秘密なし=OK".to_string());
+            st.last_inspector_verdict = Some(InspectionVerdict::Rejected);
+            st.board.working = "<img src=x onerror=alert(1)>".to_string();
+            st.watchdog = TaskWatchdog::with_last_heartbeat(0, 60);
+        }
+        let response = handle_request(&local_request("GET", "/", ""), &state);
+        assert_eq!(response.status, 200);
+        let body = &response.body;
+        assert!(body.contains("今日の残り回数"));
+        assert!(body.contains("今日の残り金額"));
+        assert!(body.contains("id=\"budget-runs-bar\""));
+        assert!(body.contains("id=\"budget-yen-bar\""));
+        assert!(body.contains("見守り状態"));
+        assert!(body.contains("応答がないため一時停止中"));
+        assert!(body.contains("変更の確認レポート"));
+        assert!(body.contains("変更を確認する"));
+        assert!(body.contains("data-recovery=\"retry\""));
+        assert!(body.contains("data-recovery=\"change_instruction\""));
+        assert!(body.contains("data-recovery=\"restore_and_exit\""));
+        assert!(body.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(!body.contains("<script>alert(1)</script>"));
+        assert!(body.contains("&lt;img src=x onerror=alert(1)&gt;"));
+        assert!(!body.contains("<img src=x"));
+        assert!(body.contains("/api/recovery"));
+        assert!(body.contains("/api/inspect"));
+        assert!(!body.contains("innerHTML"));
+        assert!(!body.contains("__WATCHDOG__"));
+        assert!(!body.contains("__INSPECTOR_SUMMARY__"));
+        let csp = response
+            .headers
+            .iter()
+            .find(|(name, _)| *name == "Content-Security-Policy")
+            .map(|(_, value)| *value)
+            .expect("csp header");
+        assert!(csp.contains("script-src 'self' 'unsafe-inline'"));
+        assert!(csp.contains("connect-src 'self'"));
     }
 
     #[test]
