@@ -1,8 +1,11 @@
 use std::env;
 use std::path::PathBuf;
 use std::process;
+use std::time::Duration;
 
 use hako_guard::audit;
+use hako_guard::budget;
+use hako_guard::runner::{self, RunRequest};
 use hako_guard::snapshot;
 use hako_guard::ui;
 
@@ -132,7 +135,166 @@ fn main() {
                 }
             }
         }
+        "run" => {
+            if let Err(code) = cmd_run(&args[2..]) {
+                process::exit(code);
+            }
+        }
         _ => print_usage(),
+    }
+}
+fn cmd_run(args: &[String]) -> Result<(), i32> {
+    let mut workspace: Option<PathBuf> = None;
+    let mut timeout_secs: u64 = runner::DEFAULT_TIMEOUT_SECS;
+    let mut auto_rollback = false;
+    let mut command: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--workspace" if i + 1 < args.len() => {
+                workspace = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--timeout" if i + 1 < args.len() => {
+                timeout_secs = args[i + 1].parse::<u64>().map_err(|_| {
+                    eprintln!("--timeout には秒数（整数）を指定してください。");
+                    2
+                })?;
+                i += 2;
+            }
+            "--auto-rollback" => {
+                auto_rollback = true;
+                i += 1;
+            }
+            "--" => {
+                command = args[i + 1..].to_vec();
+                break;
+            }
+            other if other.starts_with("--timeout=") => {
+                let value = other.trim_start_matches("--timeout=");
+                timeout_secs = value.parse::<u64>().map_err(|_| {
+                    eprintln!("--timeout には秒数（整数）を指定してください。");
+                    2
+                })?;
+                i += 1;
+            }
+            other if other.starts_with("--workspace=") => {
+                let value = other.trim_start_matches("--workspace=");
+                workspace = Some(PathBuf::from(value));
+                i += 1;
+            }
+            other => {
+                eprintln!("不明な引数です: {}", other);
+                print_usage();
+                return Err(2);
+            }
+        }
+    }
+
+    if command.is_empty() {
+        eprintln!("実行するコマンドを -- の後に指定してください。");
+        print_usage();
+        return Err(2);
+    }
+    if timeout_secs == 0 {
+        eprintln!("--timeout は 1 秒以上を指定してください。");
+        return Err(2);
+    }
+
+    let budget_path = workspace
+        .as_ref()
+        .map(|ws| ws.join(".hako-budget.state"))
+        .unwrap_or_else(|| PathBuf::from(".hako-budget.state"));
+    let mut budget = budget::BudgetGuard::load_or_new(&budget_path, 20, 500);
+
+    let mut request = RunRequest::new(command)
+        .with_timeout(Duration::from_secs(timeout_secs))
+        .with_auto_rollback(auto_rollback);
+    if let Some(ws) = workspace.as_ref() {
+        request = request.with_workspace(ws.clone());
+    }
+
+    let report = runner::run_governed(&request, &mut budget).map_err(|err| {
+        eprintln!("実行に失敗しました: {}", err);
+        1
+    })?;
+
+    // 予算状態を保存（拒否時も日付リセット等があり得るため保存する）。
+    if let Err(err) = budget.save(&budget_path) {
+        eprintln!("予算状態の保存に失敗しました: {}", err);
+        return Err(1);
+    }
+
+    print_run_report(&report);
+
+    if report.is_success() {
+        Ok(())
+    } else {
+        Err(1)
+    }
+}
+
+fn print_run_report(report: &runner::RunReport) {
+    let outcome = match report.outcome {
+        runner::RunOutcome::Completed => "完了",
+        runner::RunOutcome::Denied => "拒否",
+        runner::RunOutcome::TimedOut => "タイムアウト",
+        runner::RunOutcome::Failed => "失敗",
+    };
+    println!("結果: {}", outcome);
+    if let Some(code) = report.exit_code {
+        println!("終了コード: {}", code);
+    }
+    if report.timed_out {
+        println!("タイムアウト: yes");
+    }
+    if report.estop_blocked {
+        println!("E-STOP: 有効（実行拒否）");
+    }
+    if report.budget_blocked {
+        println!("予算: 上限超過（実行拒否）");
+    }
+    if let Some(snapshot_id) = report.snapshot_id.as_ref() {
+        println!("スナップショット: {}", snapshot_id);
+    }
+    if !report.changed_files.is_empty() {
+        println!("変更ファイル: {}", report.changed_files.len());
+        for path in &report.changed_files {
+            println!("  - {}", path);
+        }
+    }
+    if !report.violations.is_empty() {
+        println!("違反/警告:");
+        for violation in &report.violations {
+            println!("  - {}", violation);
+        }
+    }
+    if report.rollback_performed {
+        println!("自動ロールバック: 実行済み");
+    }
+    println!(
+        "検査: {}",
+        if report.inspection_passed {
+            "合格"
+        } else {
+            "不合格"
+        }
+    );
+
+    if !report.stdout.is_empty() {
+        println!("--- stdout ---");
+        print!("{}", report.stdout);
+        if !report.stdout.ends_with('\n') {
+            println!();
+        }
+    }
+    if !report.stderr.is_empty() {
+        println!("--- stderr ---");
+        print!("{}", report.stderr);
+        if !report.stderr.ends_with('\n') {
+            println!();
+        }
     }
 }
 
@@ -145,6 +307,7 @@ fn print_usage() {
     println!("  hako-guard snapshots <WORKSPACE_DIR>");
     println!("  hako-guard diff <SNAPSHOT_DIR> <WORKSPACE_DIR>");
     println!("  hako-guard log [--limit N] [--file <AUDIT_JSONL>]");
+    println!("  hako-guard run [--workspace <DIR>] [--timeout <SECS>] [--auto-rollback] -- <CMD> [ARGS...]");
 }
 
 fn print_audit_events(read: &audit::AuditRead) {
