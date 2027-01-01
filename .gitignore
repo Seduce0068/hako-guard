@@ -1,0 +1,4 @@
+/target
+.hako-snapshots/
+*.swp
+.DS_Store

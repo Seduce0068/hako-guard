@@ -1,0 +1,9 @@
+[package]
+name = "hako-guard"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency local single-binary external governor for non-technical AI users"
+repository = "https://github.com/Seduce0068/hako-guard"
+
+[dependencies]
