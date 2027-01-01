@@ -246,65 +246,134 @@ fn delimiters_balanced(text: &str) -> bool {
     if text.contains("<<<<<<<") || text.contains(">>>>>>>") {
         return false;
     }
+    let chars: Vec<char> = text.chars().collect();
     let mut stack: Vec<char> = Vec::new();
-    let mut chars = text.chars().peekable();
+    let mut index = 0;
     let mut in_line_comment = false;
     let mut in_block_comment = false;
     let mut quote: Option<char> = None;
-    while let Some(ch) = chars.next() {
+    while index < chars.len() {
+        let ch = chars[index];
         if in_line_comment {
             if ch == '\n' {
                 in_line_comment = false;
             }
+            index += 1;
             continue;
         }
         if in_block_comment {
-            if ch == '*' && chars.peek() == Some(&'/') {
-                chars.next();
+            if ch == '*' && chars.get(index + 1) == Some(&'/') {
                 in_block_comment = false;
+                index += 2;
+            } else {
+                index += 1;
             }
             continue;
         }
         if let Some(active_quote) = quote {
             if ch == '\\' {
-                chars.next();
+                index += 2;
                 continue;
             }
             if ch == active_quote {
                 quote = None;
             }
+            index += 1;
             continue;
         }
         match ch {
-            '"' | '\'' | '`' => quote = Some(ch),
-            '/' if chars.peek() == Some(&'/') => {
-                chars.next();
+            '"' | '`' => {
+                quote = Some(ch);
+                index += 1;
+            }
+            '\'' => {
+                if let Some(next) = skip_char_literal(&chars, index) {
+                    index = next;
+                } else {
+                    index += 1;
+                    while index < chars.len() && is_ident_continue(chars[index]) {
+                        index += 1;
+                    }
+                }
+            }
+            '/' if chars.get(index + 1) == Some(&'/') => {
                 in_line_comment = true;
+                index += 2;
             }
-            '/' if chars.peek() == Some(&'*') => {
-                chars.next();
+            '/' if chars.get(index + 1) == Some(&'*') => {
                 in_block_comment = true;
+                index += 2;
             }
-            '{' | '(' | '[' => stack.push(ch),
+            '{' | '(' | '[' => {
+                stack.push(ch);
+                index += 1;
+            }
             '}' => {
                 if stack.pop() != Some('{') {
                     return false;
                 }
+                index += 1;
             }
             ')' => {
                 if stack.pop() != Some('(') {
                     return false;
                 }
+                index += 1;
             }
             ']' => {
                 if stack.pop() != Some('[') {
                     return false;
                 }
+                index += 1;
             }
-            _ => {}
+            _ => index += 1,
         }
     }
     quote.is_none() && !in_block_comment && stack.is_empty()
+}
+
+fn skip_char_literal(chars: &[char], quote_index: usize) -> Option<usize> {
+    let next = quote_index + 1;
+    let first = *chars.get(next)?;
+    if first == '\\' {
+        let mut cursor = next + 1;
+        let escaped = *chars.get(cursor)?;
+        if escaped == 'u' && chars.get(cursor + 1) == Some(&'{') {
+            cursor += 2;
+            while cursor < chars.len() && chars[cursor] != '}' {
+                cursor += 1;
+            }
+            if cursor >= chars.len() {
+                return None;
+            }
+            cursor += 1;
+        } else if escaped == 'x' {
+            cursor += 1;
+            let mut digits = 0;
+            while cursor < chars.len() && digits < 2 && chars[cursor].is_ascii_hexdigit() {
+                cursor += 1;
+                digits += 1;
+            }
+            if digits != 2 {
+                return None;
+            }
+        } else {
+            cursor += 1;
+        }
+        if chars.get(cursor) == Some(&'\'') {
+            Some(cursor + 1)
+        } else {
+            None
+        }
+    } else if chars.get(next + 1) == Some(&'\'') {
+        Some(next + 2)
+    } else {
+        None
+    }
+}
+
+fn is_ident_continue(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
 }
 
 fn check_no_secrets(artifact: &ExecutionArtifact) -> bool {
@@ -799,6 +868,45 @@ mod tests {
             let report = inspector.inspect(&artifact);
             assert!(!report.no_secrets, "secret not detected: {secret}");
         }
+    }
+
+    #[test]
+    fn delimiters_balanced_accepts_odd_lifetime_annotations() {
+        let cases = [
+            "struct S<'a>(&'a str);",
+            "fn f<'a>(x: &'a str) -> &'a str { x }",
+            "impl<'a, 'b> Wrap<'a, 'b> { fn get(&'a self) -> &'b str { \"\" } }",
+            "let c = '{'; let d = '}'; let e = '\\n'; let f = '\\'';",
+        ];
+        for code in cases {
+            assert!(delimiters_balanced(code), "code={code}");
+        }
+        assert!(!delimiters_balanced("fn f<'a>(x: &'a str) -> &'a str { x"));
+        assert!(!delimiters_balanced("let c = '{'; fn open() {"));
+    }
+
+    #[test]
+    fn lifetimes_do_not_mark_artifact_as_broken() {
+        let inspector = LocalHeuristicInspector::new("inspector-1");
+        for after in [
+            "struct S<'a>(&'a str);",
+            "fn f<'a>(x: &'a str) -> &'a str { x }",
+        ] {
+            let artifact = ExecutionArtifact::new(
+                "node.rs を更新",
+                "executor-1",
+                vec![FileChange::new("node.rs", "", after)],
+            );
+            let report = inspector.inspect(&artifact);
+            assert!(report.not_broken, "after={after} report={report:?}");
+            assert_eq!(report.verdict, InspectionVerdict::Approved);
+        }
+        let broken = ExecutionArtifact::new(
+            "node.rs を更新",
+            "executor-1",
+            vec![FileChange::new("node.rs", "", "fn f<'a>(x: &'a str) { x")],
+        );
+        assert!(!inspector.inspect(&broken).not_broken);
     }
 
     #[test]
