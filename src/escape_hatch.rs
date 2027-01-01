@@ -268,7 +268,7 @@ fn mask_basic_auth_urls(input: &str) -> String {
     let mut ranges = Vec::new();
     let mut search = 0;
     while let Some(pos) = find_subslice(bytes, b"://", search) {
-        let sep = search + pos;
+        let sep = pos;
         let mut scheme_start = sep;
         while scheme_start > 0 && is_scheme_byte(bytes[scheme_start - 1]) {
             scheme_start -= 1;
@@ -935,6 +935,31 @@ mod tests {
             assert!(!redacted.contains(raw), "path leaked: {raw}");
         }
         assert!(redacted.contains(REDACTED));
+    }
+
+    #[test]
+    fn mask_basic_auth_urls_handles_long_prefix_and_multiple_urls() {
+        let log = "012345678901234567890123456789 https://a.com https://u:p@b.com";
+        let redacted = redact_diagnostic_log(log);
+        assert!(!redacted.contains("u:p"), "redacted={redacted}");
+        assert!(
+            redacted.contains("https://[REDACTED]@b.com"),
+            "redacted={redacted}"
+        );
+        assert!(redacted.contains("https://a.com"), "redacted={redacted}");
+    }
+
+    #[test]
+    fn mask_basic_auth_urls_does_not_leak_user_after_plain_url() {
+        let log = "https://example.com/aaaaaaaaaa https://user:pass@example.invalid";
+        let redacted = redact_diagnostic_log(log);
+        assert!(!redacted.contains("user"), "redacted={redacted}");
+        assert!(!redacted.contains("pass"), "redacted={redacted}");
+        assert!(
+            redacted.contains("https://[REDACTED]@example.invalid"),
+            "redacted={redacted}"
+        );
+        assert!(redacted.contains("https://example.com/aaaaaaaaaa"));
     }
 
     #[test]
