@@ -1,3 +1,5 @@
+use std::fs;
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,13 +165,18 @@ impl PolicyGuard {
         }
     }
 
+    /// パスの境界を Fail-Closed で判定する。異常入力・symlink 脱出・解決不能はすべて false。
     pub fn is_inside_workspace(&self, candidate: &Path) -> bool {
-        let resolved = if candidate.is_absolute() {
-            normalize_lexical(candidate)
-        } else {
-            normalize_lexical(&self.workspace_root.join(candidate))
+        if validate_path_boundary(candidate).is_err() {
+            return false;
+        }
+        let Some(canonical_root) = canonicalize_allow_missing(&self.workspace_root) else {
+            return false;
         };
-        resolved.starts_with(&self.workspace_root)
+        let Some(resolved) = resolve_within_filesystem(&canonical_root, candidate) else {
+            return false;
+        };
+        resolved.starts_with(&canonical_root)
     }
 }
 
@@ -187,25 +194,325 @@ pub fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
+fn validate_path_boundary(path: &Path) -> Result<(), &'static str> {
+    if path.as_os_str().is_empty() {
+        return Err("空のパス");
+    }
+    let Some(raw) = path.to_str() else {
+        return Err("UTF-8 ではないパス");
+    };
+    if raw.trim().is_empty() {
+        return Err("空のパス");
+    }
+    if raw.contains('\0') || raw.chars().any(char::is_control) {
+        return Err("制御文字を含むパス");
+    }
+    if raw.contains('\\') {
+        return Err("Windows 形式の区切り文字を含むパス");
+    }
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err("ドライブ指定を含むパス");
+    }
+    Ok(())
+}
+
+fn canonicalize_allow_missing(path: &Path) -> Option<PathBuf> {
+    let mut existing = path.to_path_buf();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        match fs::symlink_metadata(&existing) {
+            Ok(_) => {
+                let mut resolved = fs::canonicalize(&existing).ok()?;
+                for name in tail.iter().rev() {
+                    resolved.push(name);
+                }
+                return Some(resolved);
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                let name = existing.file_name()?.to_os_string();
+                tail.push(name);
+                let parent = existing.parent()?.to_path_buf();
+                if parent == existing {
+                    return None;
+                }
+                existing = parent;
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+fn resolve_within_filesystem(canonical_root: &Path, candidate: &Path) -> Option<PathBuf> {
+    let mut resolved = if candidate.is_absolute() {
+        PathBuf::new()
+    } else {
+        canonical_root.to_path_buf()
+    };
+    let mut saw_root = !candidate.is_absolute();
+    for comp in candidate.components() {
+        match comp {
+            Component::Prefix(_) => return None,
+            Component::RootDir => {
+                resolved = PathBuf::from(std::path::MAIN_SEPARATOR.to_string());
+                saw_root = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !resolved.pop() {
+                    return None;
+                }
+            }
+            Component::Normal(name) => {
+                resolved.push(name);
+                match fs::symlink_metadata(&resolved) {
+                    Ok(_) => {
+                        resolved = fs::canonicalize(&resolved).ok()?;
+                    }
+                    Err(err) if err.kind() == ErrorKind::NotFound => {}
+                    Err(_) => return None,
+                }
+            }
+        }
+    }
+    if !saw_root {
+        return None;
+    }
+    Some(resolved)
+}
+
 pub fn detect_secret(text: &str) -> Option<&'static str> {
-    if text.contains("-----BEGIN ") && text.contains("PRIVATE KEY-----") {
+    if contains_pem_private_key(text) {
         return Some("秘密鍵");
     }
-    if text.contains("ghp_") || text.contains("github_pat_") {
-        return Some("GitHub トークン");
+    if contains_basic_auth_url(text) {
+        return Some("パスワード付き URL");
     }
-    if text.contains("sk-") && text.len() >= 20 {
-        return Some("API キー");
+    if contains_jwt(text) {
+        return Some("ログイン用トークン");
     }
-    if text.contains("AKIA") && text.len() >= 20 {
+    if contains_aws_access_key(text) {
         return Some("クラウドアクセスキー");
     }
+    if contains_prefixed_token(text, &["ghp_", "gho_", "ghu_", "ghs_", "ghr_"], 12, |b| {
+        b.is_ascii_alphanumeric()
+    }) {
+        return Some("GitHub トークン");
+    }
+    if contains_prefixed_token(text, &["github_pat_"], 20, |b| {
+        b.is_ascii_alphanumeric() || b == b'_'
+    }) {
+        return Some("GitHub トークン");
+    }
+    if contains_prefixed_token(
+        text,
+        &["xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-"],
+        10,
+        |b| b.is_ascii_alphanumeric() || b == b'-',
+    ) {
+        return Some("Slack トークン");
+    }
+    if contains_prefixed_token(text, &["sk_live_", "rk_live_"], 16, |b| {
+        b.is_ascii_alphanumeric()
+    }) {
+        return Some("Stripe の API キー");
+    }
+    if contains_prefixed_token(text, &["sk-"], 16, |b| {
+        b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+    }) {
+        return Some("API キー");
+    }
     None
+}
+
+fn contains_pem_private_key(text: &str) -> bool {
+    text.contains("-----BEGIN ") && text.contains("PRIVATE KEY-----")
+}
+
+fn contains_aws_access_key(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    for prefix in [b"AKIA".as_slice(), b"ASIA".as_slice()] {
+        let mut search = 0;
+        while let Some(pos) = find_subslice(&bytes[search..], prefix) {
+            let idx = search + pos;
+            let preceded_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+            let mut end = idx + prefix.len();
+            while end < bytes.len()
+                && (bytes[end].is_ascii_uppercase() || bytes[end].is_ascii_digit())
+            {
+                end += 1;
+            }
+            let suffix_len = end - (idx + prefix.len());
+            let followed_ok = end >= bytes.len() || !bytes[end].is_ascii_alphanumeric();
+            if preceded_ok && suffix_len >= 16 && followed_ok {
+                return true;
+            }
+            search = idx + 1;
+        }
+    }
+    false
+}
+
+fn contains_prefixed_token<F>(
+    text: &str,
+    prefixes: &[&str],
+    min_suffix_len: usize,
+    allowed: F,
+) -> bool
+where
+    F: Fn(u8) -> bool,
+{
+    let bytes = text.as_bytes();
+    for prefix in prefixes {
+        let needle = prefix.as_bytes();
+        let mut search = 0;
+        while let Some(pos) = find_subslice(&bytes[search..], needle) {
+            let idx = search + pos;
+            let preceded_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+            let suffix_start = idx + needle.len();
+            let mut end = suffix_start;
+            while end < bytes.len() && allowed(bytes[end]) {
+                end += 1;
+            }
+            if preceded_ok && end - suffix_start >= min_suffix_len {
+                return true;
+            }
+            search = idx + 1;
+        }
+    }
+    false
+}
+
+fn contains_jwt(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut search = 0;
+    while let Some(pos) = find_subslice(&bytes[search..], b"eyJ") {
+        let idx = search + pos;
+        let preceded_ok = idx == 0 || !is_base64url_byte(bytes[idx - 1]);
+        if preceded_ok {
+            let mut cursor = idx;
+            let mut segments = 0;
+            let mut valid = false;
+            loop {
+                let segment_start = cursor;
+                while cursor < bytes.len() && is_base64url_byte(bytes[cursor]) {
+                    cursor += 1;
+                }
+                let segment_len = cursor - segment_start;
+                segments += 1;
+                let min_len = match segments {
+                    1 => 4,
+                    2 => 2,
+                    _ => 1,
+                };
+                if segment_len < min_len {
+                    break;
+                }
+                if segments == 3 {
+                    valid = true;
+                    break;
+                }
+                if cursor < bytes.len() && bytes[cursor] == b'.' {
+                    cursor += 1;
+                } else {
+                    break;
+                }
+            }
+            if valid {
+                return true;
+            }
+        }
+        search = idx + 1;
+    }
+    false
+}
+
+fn contains_basic_auth_url(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut search = 0;
+    while let Some(pos) = find_subslice(&bytes[search..], b"://") {
+        let sep = search + pos;
+        let mut scheme_start = sep;
+        while scheme_start > 0 && is_scheme_byte(bytes[scheme_start - 1]) {
+            scheme_start -= 1;
+        }
+        let scheme = &bytes[scheme_start..sep];
+        let valid_scheme = !scheme.is_empty()
+            && scheme[0].is_ascii_alphabetic()
+            && scheme.iter().all(|&b| is_scheme_byte(b));
+        if valid_scheme {
+            let authority_start = sep + 3;
+            let mut end = authority_start;
+            while end < bytes.len() && !is_authority_end_byte(bytes[end]) {
+                end += 1;
+            }
+            let authority = &bytes[authority_start..end];
+            if let Some(at) = authority.iter().position(|&b| b == b'@') {
+                let userinfo = &authority[..at];
+                if let Some(colon) = userinfo.iter().position(|&b| b == b':') {
+                    let user = &userinfo[..colon];
+                    let password = &userinfo[colon + 1..];
+                    if !user.is_empty() && !password.is_empty() {
+                        return true;
+                    }
+                }
+            }
+        }
+        search = sep + 3;
+    }
+    false
+}
+
+fn is_base64url_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+fn is_scheme_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'+' || b == b'-' || b == b'.'
+}
+
+fn is_authority_end_byte(b: u8) -> bool {
+    matches!(
+        b,
+        b'/' | b'?'
+            | b'#'
+            | b' '
+            | b'\t'
+            | b'\r'
+            | b'\n'
+            | b'"'
+            | b'\''
+            | b'<'
+            | b'>'
+            | b')'
+            | b']'
+            | b'}'
+            | b','
+    )
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn workspace_action(path: impl Into<PathBuf>, content: &str) -> ActionKind {
+        ActionKind::WriteFile {
+            path: path.into(),
+            content: content.to_string(),
+        }
+    }
+
+    fn read_action(path: impl Into<PathBuf>) -> ActionKind {
+        ActionKind::ReadFile { path: path.into() }
+    }
 
     #[test]
     fn blocks_path_traversal_outside_workspace() {
@@ -263,5 +570,318 @@ mod tests {
             path: PathBuf::from("note.txt"),
         };
         assert!(matches!(guard.evaluate(&read), GuardDecision::Deny { .. }));
+    }
+
+    #[test]
+    fn denies_abnormal_path_inputs() {
+        let guard = PolicyGuard::new("/tmp/safe-box", SafetyPreset::WorkspaceOnly);
+        let cases = [
+            PathBuf::from(""),
+            PathBuf::from("   "),
+            PathBuf::from("a\0b.txt"),
+            PathBuf::from("drafts\\note.txt"),
+            PathBuf::from("..\\escape.txt"),
+            PathBuf::from("C:/Windows/system32"),
+            PathBuf::from("C:relative.txt"),
+            PathBuf::from("nul\tname.txt"),
+        ];
+        for path in cases {
+            assert!(!guard.is_inside_workspace(&path), "path={path:?}");
+            assert!(
+                matches!(
+                    guard.evaluate(&workspace_action(path.clone(), "x")),
+                    GuardDecision::Deny { .. }
+                ),
+                "write path={path:?}"
+            );
+            assert!(
+                matches!(
+                    guard.evaluate(&read_action(path.clone())),
+                    GuardDecision::Deny { .. }
+                ),
+                "read path={path:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn denies_non_utf8_path() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let guard = PolicyGuard::new("/tmp/safe-box", SafetyPreset::WorkspaceOnly);
+        let path = PathBuf::from(OsString::from_vec(vec![b'a', 0xff, b'b']));
+        assert!(!guard.is_inside_workspace(&path));
+        assert!(matches!(
+            guard.evaluate(&read_action(path)),
+            GuardDecision::Deny { .. }
+        ));
+    }
+
+    #[test]
+    fn allows_absolute_path_inside_workspace_only() {
+        let guard = PolicyGuard::new("/tmp/safe-box", SafetyPreset::WorkspaceOnly);
+        assert!(guard.is_inside_workspace(Path::new("/tmp/safe-box/drafts/note.txt")));
+        assert!(!guard.is_inside_workspace(Path::new("/tmp/safe-box-other/note.txt")));
+        assert!(!guard.is_inside_workspace(Path::new("/etc/passwd")));
+    }
+
+    #[cfg(unix)]
+    struct TempLayout {
+        base: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl TempLayout {
+        fn new() -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let base = std::env::temp_dir()
+                .join(format!("hako-guard-symlink-{}-{id}", std::process::id()));
+            fs::create_dir_all(&base).expect("create base temp dir");
+            Self { base }
+        }
+
+        fn workspace(&self) -> PathBuf {
+            let dir = self.base.join("workspace");
+            fs::create_dir_all(&dir).expect("create workspace dir");
+            dir
+        }
+
+        fn outside(&self) -> PathBuf {
+            let dir = self.base.join("outside");
+            fs::create_dir_all(&dir).expect("create outside dir");
+            dir
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for TempLayout {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.base);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn denies_symlinked_directory_escape() {
+        use std::os::unix::fs::symlink;
+
+        let layout = TempLayout::new();
+        let workspace = layout.workspace();
+        let outside = layout.outside();
+        fs::write(outside.join("secret.txt"), "outside secret").expect("write outside file");
+        symlink(&outside, workspace.join("link")).expect("create symlink dir");
+
+        let guard = PolicyGuard::new(&workspace, SafetyPreset::WorkspaceOnly);
+        assert!(!guard.is_inside_workspace(Path::new("link/secret.txt")));
+        assert!(matches!(
+            guard.evaluate(&read_action(PathBuf::from("link/secret.txt"))),
+            GuardDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            guard.evaluate(&workspace_action("link/new.txt", "data")),
+            GuardDecision::Deny { .. }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn denies_symlinked_file_escape() {
+        use std::os::unix::fs::symlink;
+
+        let layout = TempLayout::new();
+        let workspace = layout.workspace();
+        let outside = layout.outside();
+        let target = outside.join("outside.txt");
+        fs::write(&target, "outside").expect("write outside file");
+        symlink(&target, workspace.join("escape.txt")).expect("create symlink file");
+
+        let guard = PolicyGuard::new(&workspace, SafetyPreset::WorkspaceOnly);
+        assert!(!guard.is_inside_workspace(Path::new("escape.txt")));
+        assert!(matches!(
+            guard.evaluate(&read_action(PathBuf::from("escape.txt"))),
+            GuardDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            guard.evaluate(&workspace_action("escape.txt", "overwrite")),
+            GuardDecision::Deny { .. }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn denies_parent_escape_after_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let layout = TempLayout::new();
+        let workspace = layout.workspace();
+        let outside = layout.outside();
+        fs::write(outside.join("secret.txt"), "outside secret").expect("write outside file");
+        symlink(&outside, workspace.join("link")).expect("create symlink dir");
+
+        let guard = PolicyGuard::new(&workspace, SafetyPreset::WorkspaceOnly);
+        assert!(!guard.is_inside_workspace(Path::new("link/../outside/secret.txt")));
+        assert!(!guard.is_inside_workspace(Path::new("link/../secret.txt")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn denies_broken_symlink_escape() {
+        use std::os::unix::fs::symlink;
+
+        let layout = TempLayout::new();
+        let workspace = layout.workspace();
+        let outside_target = layout.base.join("outside").join("not-yet-created.txt");
+        symlink(&outside_target, workspace.join("broken-link")).expect("create broken symlink");
+
+        let guard = PolicyGuard::new(&workspace, SafetyPreset::WorkspaceOnly);
+        assert!(!guard.is_inside_workspace(Path::new("broken-link")));
+        assert!(matches!(
+            guard.evaluate(&workspace_action("broken-link", "data")),
+            GuardDecision::Deny { .. }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn allows_real_paths_inside_workspace() {
+        let layout = TempLayout::new();
+        let workspace = layout.workspace();
+        fs::create_dir_all(workspace.join("drafts")).expect("create drafts dir");
+        fs::write(workspace.join("drafts/note.txt"), "hello").expect("write note file");
+
+        let guard = PolicyGuard::new(&workspace, SafetyPreset::WorkspaceOnly);
+        assert!(guard.is_inside_workspace(Path::new("drafts/note.txt")));
+        assert!(guard.is_inside_workspace(Path::new("new-dir/new-file.txt")));
+        assert_eq!(
+            guard.evaluate(&read_action(PathBuf::from("drafts/note.txt"))),
+            GuardDecision::Allow
+        );
+        assert_eq!(
+            guard.evaluate(&workspace_action("drafts/new.txt", "hello")),
+            GuardDecision::Allow
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn denies_symlinked_workspace_root_escape_when_outside() {
+        use std::os::unix::fs::symlink;
+
+        let layout = TempLayout::new();
+        let real_workspace = layout.workspace();
+        let outside = layout.outside();
+        let linked_root = layout.base.join("linked-root");
+        symlink(&real_workspace, &linked_root).expect("create symlink root");
+        let guard = PolicyGuard::new(&linked_root, SafetyPreset::WorkspaceOnly);
+        assert!(guard.is_inside_workspace(Path::new("note.txt")));
+        assert!(!guard.is_inside_workspace(&outside.join("secret.txt")));
+    }
+
+    #[test]
+    fn detects_cloud_access_keys() {
+        assert_eq!(
+            detect_secret("aws=AKIAIOSFODNN7EXAMPLE"),
+            Some("クラウドアクセスキー")
+        );
+        assert_eq!(
+            detect_secret("ASIAIOSFODNN7EXAMPLE"),
+            Some("クラウドアクセスキー")
+        );
+        assert_eq!(detect_secret("AKIA is a prefix label"), None);
+        assert_eq!(detect_secret("akiaiosfodnn7example"), None);
+    }
+
+    #[test]
+    fn detects_github_tokens() {
+        assert_eq!(
+            detect_secret("token ghp_1234567890abcdef"),
+            Some("GitHub トークン")
+        );
+        assert_eq!(
+            detect_secret("gho_abcdefghijklmnopqrstuvwxyz0123456789"),
+            Some("GitHub トークン")
+        );
+        assert_eq!(
+            detect_secret("github_pat_11ABCDEFG0123456789_abcdefghij"),
+            Some("GitHub トークン")
+        );
+        assert_eq!(detect_secret("use ghp_ prefix in docs"), None);
+    }
+
+    #[test]
+    fn detects_slack_and_stripe_tokens() {
+        assert_eq!(
+            detect_secret("xoxb-1234567890-abcdefghij"),
+            Some("Slack トークン")
+        );
+        assert_eq!(
+            detect_secret("xoxp-1234567890-abcdefghij"),
+            Some("Slack トークン")
+        );
+        assert_eq!(
+            detect_secret("sk_live_1234567890abcdef"), // betterleaks:allow
+            Some("Stripe の API キー")
+        );
+        assert_eq!(
+            detect_secret("rk_live_1234567890abcdef"), // betterleaks:allow
+            Some("Stripe の API キー")
+        );
+        assert_eq!(detect_secret("xoxb- short"), None);
+    }
+
+    #[test]
+    fn detects_pem_private_key() {
+        assert_eq!(
+            detect_secret("-----BEGIN RSA PRIVATE KEY-----\nabc"), // betterleaks:allow
+            Some("秘密鍵")
+        );
+        assert_eq!(
+            detect_secret("-----BEGIN OPENSSH PRIVATE KEY-----\nabc"), // betterleaks:allow
+            Some("秘密鍵")
+        );
+        assert_eq!(detect_secret("-----BEGIN CERTIFICATE-----\nabc"), None);
+    }
+
+    #[test]
+    fn detects_jwt_and_ignores_partial_shapes() {
+        let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"; // betterleaks:allow
+        assert_eq!(detect_secret(jwt), Some("ログイン用トークン"));
+        assert_eq!(detect_secret("eyJhbGciOiJIUzI1NiJ9"), None);
+        assert_eq!(detect_secret("eyJhbGciOiJIUzI1NiJ9.only-two"), None);
+    }
+
+    #[test]
+    fn detects_basic_auth_url_and_ignores_plain_urls() {
+        assert_eq!(
+            detect_secret("https://user:password@example.com/path"),
+            Some("パスワード付き URL")
+        );
+        assert_eq!(
+            detect_secret("ftp://user:pass@files.example.invalid"), // betterleaks:allow
+            Some("パスワード付き URL")
+        );
+        assert_eq!(detect_secret("https://example.com/path"), None);
+        assert_eq!(
+            detect_secret("https://example.com/contact?email=a@b.invalid"),
+            None
+        );
+        assert_eq!(detect_secret("https://example.com:8443/path"), None);
+        assert_eq!(detect_secret("mailto:user@example.com"), None);
+    }
+
+    #[test]
+    fn suppresses_false_positives_for_everyday_text() {
+        assert_eq!(detect_secret("task-force-update-plan-2026"), None);
+        assert_eq!(detect_secret("the desk-top note is ready"), None);
+        assert_eq!(detect_secret("using sk- in prose only"), None);
+        assert_eq!(detect_secret("secret key value goes here"), None);
+    }
+
+    #[test]
+    fn detects_api_key_prefix() {
+        assert_eq!(detect_secret("sk-proj-1234567890abcdef"), Some("API キー"));
     }
 }
