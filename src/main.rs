@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use hako_guard::audit;
 use hako_guard::budget;
+use hako_guard::config;
 use hako_guard::runner::{self, RunRequest};
 use hako_guard::snapshot;
 use hako_guard::ui;
@@ -137,6 +138,16 @@ fn main() {
         }
         "run" => {
             if let Err(code) = cmd_run(&args[2..]) {
+                process::exit(code);
+            }
+        }
+        "init" => {
+            if let Err(code) = cmd_init(&args[2..]) {
+                process::exit(code);
+            }
+        }
+        "doctor" => {
+            if let Err(code) = cmd_doctor(&args[2..]) {
                 process::exit(code);
             }
         }
@@ -298,6 +309,76 @@ fn print_run_report(report: &runner::RunReport) {
     }
 }
 
+fn cmd_init(args: &[String]) -> Result<(), i32> {
+    let mut dir = PathBuf::from(".");
+    let mut force = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" if i + 1 < args.len() => {
+                dir = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--force" => {
+                force = true;
+                i += 1;
+            }
+            other if other.starts_with("--dir=") => {
+                dir = PathBuf::from(other.trim_start_matches("--dir="));
+                i += 1;
+            }
+            other => {
+                eprintln!("不明な引数です: {}", other);
+                return Err(2);
+            }
+        }
+    }
+
+    match config::init_layout(&dir, force) {
+        Ok(created) => {
+            println!("初期化が完了しました。");
+            for path in created {
+                println!("  - {}", path.display());
+            }
+            println!("次の確認: hako-guard doctor --dir {}", dir.display());
+            Ok(())
+        }
+        Err(err) => {
+            eprintln!("初期化に失敗しました: {}", err);
+            Err(1)
+        }
+    }
+}
+
+fn cmd_doctor(args: &[String]) -> Result<(), i32> {
+    let mut dir = PathBuf::from(".");
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" if i + 1 < args.len() => {
+                dir = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            other if other.starts_with("--dir=") => {
+                dir = PathBuf::from(other.trim_start_matches("--dir="));
+                i += 1;
+            }
+            other => {
+                eprintln!("不明な引数です: {}", other);
+                return Err(2);
+            }
+        }
+    }
+
+    let report = config::doctor(&dir);
+    print!("{}", config::render_doctor_report(&report));
+    if report.has_error() {
+        Err(1)
+    } else {
+        Ok(())
+    }
+}
+
 fn print_usage() {
     println!("hako-guard — 非エンジニア向けローカル外部ガバナー (MVP)");
     println!("使い方:");
@@ -308,6 +389,8 @@ fn print_usage() {
     println!("  hako-guard diff <SNAPSHOT_DIR> <WORKSPACE_DIR>");
     println!("  hako-guard log [--limit N] [--file <AUDIT_JSONL>]");
     println!("  hako-guard run [--workspace <DIR>] [--timeout <SECS>] [--auto-rollback] -- <CMD> [ARGS...]");
+    println!("  hako-guard init [--dir <PATH>] [--force]");
+    println!("  hako-guard doctor [--dir <PATH>]");
 }
 
 fn print_audit_events(read: &audit::AuditRead) {
