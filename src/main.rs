@@ -64,6 +64,40 @@ fn main() {
                 }
             }
         }
+        "snapshots" => {
+            let dir = PathBuf::from(args.get(2).map(String::as_str).unwrap_or("./demo-box"));
+            let snap_root = resolve_snapshot_root(&dir);
+            match snapshot::list_snapshots(&snap_root) {
+                Ok(records) => {
+                    if records.is_empty() {
+                        println!("スナップショットはありません。");
+                    } else {
+                        for rec in records {
+                            println!("{} ({} 件) {}", rec.id, rec.file_count, rec.path.display());
+                        }
+                    }
+                }
+                Err(err) => {
+                    eprintln!("スナップショット一覧の取得に失敗しました: {}", err);
+                    process::exit(1);
+                }
+            }
+        }
+        "diff" => {
+            if args.len() < 4 {
+                eprintln!("使い方: hako-guard diff <snapshot_dir> <workspace_dir>");
+                process::exit(1);
+            }
+            let snap_dir = PathBuf::from(&args[2]);
+            let ws = PathBuf::from(&args[3]);
+            match snapshot::diff_workspace_against_snapshot(&snap_dir, &ws) {
+                Ok(diff) => print_diff(&diff),
+                Err(err) => {
+                    eprintln!("差分の確認に失敗しました: {}", err);
+                    process::exit(1);
+                }
+            }
+        }
         _ => print_usage(),
     }
 }
@@ -74,4 +108,51 @@ fn print_usage() {
     println!("  hako-guard serve --workspace <DIR> --port <PORT>");
     println!("  hako-guard snapshot <WORKSPACE_DIR>");
     println!("  hako-guard restore <SNAPSHOT_DIR> <WORKSPACE_DIR>");
+    println!("  hako-guard snapshots <WORKSPACE_DIR>");
+    println!("  hako-guard diff <SNAPSHOT_DIR> <WORKSPACE_DIR>");
+}
+
+fn resolve_snapshot_root(dir: &PathBuf) -> PathBuf {
+    let nested = dir.join(".hako-snapshots");
+    if nested.is_dir() {
+        return nested;
+    }
+    if dir.file_name().and_then(|name| name.to_str()) == Some(".hako-snapshots") {
+        return dir.clone();
+    }
+    let looks_like_root = std::fs::read_dir(dir)
+        .map(|entries| {
+            entries.filter_map(Result::ok).any(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with("snap-"))
+                    && entry.file_type().map(|t| t.is_dir()).unwrap_or(false)
+            })
+        })
+        .unwrap_or(false);
+    if looks_like_root {
+        dir.clone()
+    } else {
+        nested
+    }
+}
+
+fn print_diff(diff: &snapshot::SnapshotDiff) {
+    if diff.is_empty() {
+        println!("差分はありません。");
+        return;
+    }
+    println!("追加: {} 件", diff.added.len());
+    for path in &diff.added {
+        println!("  {}", path.display());
+    }
+    println!("変更: {} 件", diff.modified.len());
+    for path in &diff.modified {
+        println!("  {}", path.display());
+    }
+    println!("削除: {} 件", diff.deleted.len());
+    for path in &diff.deleted {
+        println!("  {}", path.display());
+    }
 }
