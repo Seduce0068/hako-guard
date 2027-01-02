@@ -1,3 +1,5 @@
+//! ローカルループバック向けの最小 HTTP UI サーバ。
+
 use std::fmt::Write as FmtWrite;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -23,6 +25,7 @@ const MAX_BODY_BYTES: usize = 64 * 1024;
 const MAX_HEADER_COUNT: usize = 64;
 const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+/// `BUDGET_STATE_FILE_NAME` 定数。
 pub const BUDGET_STATE_FILE_NAME: &str = ".hako-budget.state";
 const INSPECTOR_ID: &str = "local-inspector";
 const DEFAULT_EXECUTOR_ID: &str = "workspace-executor";
@@ -30,6 +33,7 @@ const DEFAULT_EXECUTOR_ID: &str = "workspace-executor";
 const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// `BoardState` 構造体。
 pub struct BoardState {
     pub working: String,
     pub reviewing: String,
@@ -47,6 +51,7 @@ impl Default for BoardState {
 }
 
 #[derive(Debug, Clone)]
+/// `AppState` 構造体。
 pub struct AppState {
     pub guard: PolicyGuard,
     pub budget: BudgetGuard,
@@ -59,6 +64,7 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// `new` を処理する。
     pub fn new(workspace: &Path) -> Self {
         let guard = PolicyGuard::new(workspace, SafetyPreset::WorkspaceOnly);
         let budget = BudgetGuard::load_or_new(
@@ -80,13 +86,16 @@ impl AppState {
     }
 }
 
+/// `SharedState` 型。
 pub type SharedState = Arc<Mutex<AppState>>;
 
+/// `new_shared_state` を処理する。
 pub fn new_shared_state(workspace: &Path) -> SharedState {
     Arc::new(Mutex::new(AppState::new(workspace)))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// `HttpRequest` 構造体。
 pub struct HttpRequest {
     pub method: String,
     pub path: String,
@@ -95,6 +104,7 @@ pub struct HttpRequest {
 }
 
 impl HttpRequest {
+    /// `header` を処理する。
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
@@ -104,6 +114,7 @@ impl HttpRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// `HttpResponse` 構造体。
 pub struct HttpResponse {
     pub status: u16,
     pub content_type: &'static str,
@@ -493,6 +504,7 @@ fn render_state_html(state: &AppState) -> String {
     })
 }
 
+/// `serve_local` を処理する。
 pub fn serve_local(workspace: &Path, port: u16) -> std::io::Result<()> {
     let addr = format!("127.0.0.1:{}", port);
     let listener = TcpListener::bind(&addr)?;
@@ -737,6 +749,7 @@ fn validate_host_header(request: &HttpRequest) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// `parse_http_request` を処理する。
 pub fn parse_http_request(raw: &[u8]) -> Result<HttpRequest, &'static str> {
     let split = find_subslice(raw, b"\r\n\r\n").ok_or("HTTP ヘッダが読み取れませんでした。")?;
     validate_header_bytes(&raw[..split])?;
@@ -808,6 +821,7 @@ pub fn parse_http_request(raw: &[u8]) -> Result<HttpRequest, &'static str> {
     Ok(request)
 }
 
+/// `handle_request` を処理する。
 pub fn handle_request(request: &HttpRequest, state: &SharedState) -> HttpResponse {
     if request.method == "POST" && request.path.starts_with("/api/") && !is_local_request(request) {
         return HttpResponse::error(403, "不正なオリジンからの操作は受け付けません。");
@@ -1343,11 +1357,10 @@ fn parse_check_impact_body(body: &str) -> Result<ActionKind, String> {
 
     let (kind_token, source) = match action_node {
         Some(JsonValue::String(token)) => (token.clone(), &value),
-        Some(JsonValue::Object(_)) => {
-            let nested = action_node.expect("checked object");
-            let token = json_str(nested, &["kind", "type", "action", "operation", "op"])
+        Some(node @ JsonValue::Object(_)) => {
+            let token = json_str(node, &["kind", "type", "action", "operation", "op"])
                 .ok_or_else(|| "操作の種類を指定してください。".to_string())?;
-            (token, nested)
+            (token, node)
         }
         Some(_) => {
             return Err("操作の種類は文字列で指定してください。".to_string());

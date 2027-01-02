@@ -1,6 +1,9 @@
+//! スナップショット差分に基づく変更検査レポート。
+
 use crate::guard;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// `FileChange` 構造体。
 pub struct FileChange {
     pub path: String,
     pub before: String,
@@ -8,6 +11,7 @@ pub struct FileChange {
 }
 
 impl FileChange {
+    /// `new` を処理する。
     pub fn new(
         path: impl Into<String>,
         before: impl Into<String>,
@@ -22,6 +26,7 @@ impl FileChange {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// `ExecutionArtifact` 構造体。
 pub struct ExecutionArtifact {
     pub instruction: String,
     pub executor_id: String,
@@ -31,6 +36,7 @@ pub struct ExecutionArtifact {
 }
 
 impl ExecutionArtifact {
+    /// `new` を処理する。
     pub fn new(
         instruction: impl Into<String>,
         executor_id: impl Into<String>,
@@ -45,6 +51,7 @@ impl ExecutionArtifact {
         }
     }
 
+    /// `with_snippets` を処理する。
     pub fn with_snippets(
         mut self,
         before_snippet: impl Into<String>,
@@ -55,6 +62,7 @@ impl ExecutionArtifact {
         self
     }
 
+    /// `changed_paths` を処理する。
     pub fn changed_paths(&self) -> Vec<&str> {
         self.changed_files
             .iter()
@@ -64,12 +72,14 @@ impl ExecutionArtifact {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// `InspectionVerdict` 列挙型。
 pub enum InspectionVerdict {
     Approved,
     Rejected,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// `InspectionReport` 構造体。
 pub struct InspectionReport {
     pub verdict: InspectionVerdict,
     pub not_broken: bool,
@@ -79,14 +89,17 @@ pub struct InspectionReport {
 }
 
 impl InspectionReport {
+    /// `all_passed` を処理する。
     pub fn all_passed(&self) -> bool {
         self.not_broken && self.matches_instruction && self.no_secrets
     }
 
+    /// `is_approved` を処理する。
     pub fn is_approved(&self) -> bool {
         self.verdict == InspectionVerdict::Approved
     }
 
+    /// `format_plain_summary` を処理する。
     pub fn format_plain_summary(&self) -> String {
         let verdict_line = if self.is_approved() {
             "けっか: 合格（そのまま使えます）"
@@ -112,10 +125,12 @@ impl InspectionReport {
     }
 }
 
+/// `format_plain_summary` を処理する。
 pub fn format_plain_summary(report: &InspectionReport) -> String {
     report.format_plain_summary()
 }
 
+/// `ReadOnlyInspector` トレイト。
 pub trait ReadOnlyInspector {
     fn inspect(&self, artifact: &ExecutionArtifact) -> InspectionReport;
 
@@ -125,21 +140,25 @@ pub trait ReadOnlyInspector {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// `LocalHeuristicInspector` 構造体。
 pub struct LocalHeuristicInspector {
     inspector_id: String,
 }
 
 impl LocalHeuristicInspector {
+    /// `new` を処理する。
     pub fn new(inspector_id: impl Into<String>) -> Self {
         Self {
             inspector_id: inspector_id.into(),
         }
     }
 
+    /// `with_id` を処理する。
     pub fn with_id(inspector_id: impl Into<String>) -> Self {
         Self::new(inspector_id)
     }
 
+    /// `id` を処理する。
     pub fn id(&self) -> &str {
         &self.inspector_id
     }
