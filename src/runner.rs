@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 
-use crate::budget::{BudgetGuard, BudgetStatus};
+use crate::budget::{BudgetGuard, BudgetStatus, BudgetWindowLimits};
 use crate::escape_hatch::redact_diagnostic_log;
 use crate::guard::detect_secret;
 use crate::snapshot;
@@ -270,7 +270,10 @@ pub fn run_governed_with_estop(
         return Ok(report);
     }
 
-    match budget.check(request.estimated_yen) {
+    let now_unix = BudgetGuard::now_unix_secs();
+    let windows = BudgetWindowLimits::defaults();
+    budget.prune_to_now(now_unix, &windows);
+    match budget.check_with_time(request.estimated_yen, now_unix, &windows) {
         BudgetStatus::Allowed { .. } => {}
         BudgetStatus::Exhausted { reason } => {
             let mut report = RunReport::denied(format!(
@@ -351,7 +354,17 @@ pub fn run_governed_with_estop(
     let exit_code = execution.status.and_then(|status| status.code());
     let completed_ok = !execution.timed_out && exit_code == Some(0) && inspection_passed;
     if completed_ok {
-        budget.record_success(request.estimated_yen);
+        if let Err(reason) = budget.record_success_at(request.estimated_yen, now_unix) {
+            let mut report = RunReport::denied(format!(
+                "予算状態の記録に失敗したためフェイルクローズで停止しました: {}",
+                reason
+            ));
+            report.budget_blocked = true;
+            report.violations.push(reason);
+            report.duration_ms = started.elapsed().as_millis();
+            return Ok(report);
+        }
+        budget.prune_to_now(now_unix, &windows);
     }
 
     let outcome = if execution.timed_out {
