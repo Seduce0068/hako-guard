@@ -17,6 +17,8 @@ pub mod audit;
 pub mod budget;
 /// 設定ファイルの読込・保存・初期化・診断。
 pub mod config;
+/// 子プロセス環境変数のポリシーフィルタ。
+pub mod env_policy;
 /// ウォッチドッグと復旧フローの状態機械。
 pub mod escape_hatch;
 /// Fail-Closed ポリシー評価と作業フォルダ境界チェック。
