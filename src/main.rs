@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use hako_guard::audit;
 use hako_guard::budget;
+use hako_guard::config;
 use hako_guard::runner::{self, RunRequest};
 use hako_guard::snapshot;
 use hako_guard::ui;
@@ -17,6 +18,16 @@ fn main() {
     }
 
     match args[1].as_str() {
+        "status" => {
+            if let Err(code) = cmd_status(&args[2..]) {
+                process::exit(code);
+            }
+        }
+        "undo" => {
+            if let Err(code) = cmd_undo(&args[2..]) {
+                process::exit(code);
+            }
+        }
         "support-bundle" | "support" => {
             if let Err(code) = cmd_support_bundle(&args[2..]) {
                 process::exit(code);
@@ -54,6 +65,7 @@ fn main() {
                 ),
                 Err(err) => {
                     eprintln!("スナップショット作成に失敗しました: {}", err);
+                    eprintln!("ヒント: ワークスペースのパスと書き込み権限を確認してください。");
                     process::exit(1);
                 }
             }
@@ -61,6 +73,7 @@ fn main() {
         "restore" => {
             if args.len() < 4 {
                 eprintln!("使い方: hako-guard restore <snapshot_dir> <workspace_dir>");
+                eprintln!("ヒント: `hako-guard snapshots <WORKSPACE_DIR>` で復元元を確認し、簡単に戻すなら `hako-guard undo --workspace <WORKSPACE_DIR>` が使えます。");
                 process::exit(1);
             }
             let snap_dir = PathBuf::from(&args[2]);
@@ -69,6 +82,7 @@ fn main() {
                 Ok(n) => println!("完全復元完了: {} 件", n),
                 Err(err) => {
                     eprintln!("復元に失敗しました: {}", err);
+                    eprintln!("ヒント: スナップショットのパスとワークスペースを確認してください。`hako-guard snapshots <WORKSPACE_DIR>` で一覧を確認できます。");
                     process::exit(1);
                 }
             }
@@ -95,6 +109,7 @@ fn main() {
         "diff" => {
             if args.len() < 4 {
                 eprintln!("使い方: hako-guard diff <snapshot_dir> <workspace_dir>");
+                eprintln!("ヒント: `hako-guard snapshots <WORKSPACE_DIR>` で比較するスナップショットを確認してください。");
                 process::exit(1);
             }
             let snap_dir = PathBuf::from(&args[2]);
@@ -103,6 +118,7 @@ fn main() {
                 Ok(diff) => print_diff(&diff),
                 Err(err) => {
                     eprintln!("差分の確認に失敗しました: {}", err);
+                    eprintln!("ヒント: `hako-guard snapshots <WORKSPACE_DIR>` でスナップショット名を確認してください。");
                     process::exit(1);
                 }
             }
@@ -145,7 +161,24 @@ fn main() {
                 process::exit(code);
             }
         }
-        _ => print_usage(),
+        "init" => {
+            if let Err(code) = cmd_init(&args[2..]) {
+                process::exit(code);
+            }
+        }
+        "doctor" => {
+            if let Err(code) = cmd_doctor(&args[2..]) {
+                process::exit(code);
+            }
+        }
+        "help" | "--help" | "-h" => print_usage(),
+        _ => {
+            let cmd = args[1].as_str();
+            eprintln!("不明なコマンドです: {}", cmd);
+            eprintln!("ヒント: `hako-guard status` で状態確認、`hako-guard --help` で使い方を確認できます。");
+            print_usage();
+            process::exit(2);
+        }
     }
 }
 fn cmd_run(args: &[String]) -> Result<(), i32> {
@@ -222,6 +255,7 @@ fn cmd_run(args: &[String]) -> Result<(), i32> {
 
     let report = runner::run_governed(&request, &mut budget).map_err(|err| {
         eprintln!("実行に失敗しました: {}", err);
+        eprintln!("ヒント: コマンド・ワークスペースのパス・権限を確認してください。");
         1
     })?;
 
@@ -286,6 +320,7 @@ fn print_run_report(report: &runner::RunReport) {
             "不合格"
         }
     );
+    print_run_hints(report);
 
     if !report.stdout.is_empty() {
         println!("--- stdout ---");
@@ -300,6 +335,351 @@ fn print_run_report(report: &runner::RunReport) {
         if !report.stderr.ends_with('\n') {
             println!();
         }
+    }
+}
+
+fn parse_workspace_arg(args: &[String], default: &str) -> Result<PathBuf, i32> {
+    let mut workspace = PathBuf::from(default);
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--workspace" if i + 1 < args.len() => {
+                workspace = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            a if a.starts_with("--workspace=") => {
+                workspace = PathBuf::from(a.trim_start_matches("--workspace="));
+                i += 1;
+            }
+            "--lang" if i + 1 < args.len() => {
+                // 既定は日本語。ja 以外も受け付けるが、現状は日本語ガイダンスを表示する。
+                i += 2;
+            }
+            a if a.starts_with("--lang=") => {
+                i += 1;
+                let _ = a;
+            }
+            "--help" | "-h" => {
+                print_usage();
+                return Err(0);
+            }
+            a if a.starts_with('-') => {
+                eprintln!("不明な引数です: {}", a);
+                eprintln!("ヒント: `hako-guard --help` で使い方を確認できます。");
+                return Err(2);
+            }
+            _ => {
+                // positional workspace for convenience
+                workspace = PathBuf::from(&args[i]);
+                i += 1;
+            }
+        }
+    }
+    Ok(workspace)
+}
+
+fn cmd_status(args: &[String]) -> Result<(), i32> {
+    let workspace =
+        parse_workspace_arg(args, "./demo-box").map_err(|code| if code == 0 { 0 } else { code })?;
+    if !workspace.exists() {
+        eprintln!("ワークスペースが見つかりません: {}", workspace.display());
+        eprintln!("ヒント: 先に `hako-guard serve --workspace <DIR>` または対象フォルダを指定してください。");
+        return Err(2);
+    }
+
+    let budget_path = workspace.join(".hako-budget.state");
+    let budget = budget::BudgetGuard::load_or_new(&budget_path, 20, 500);
+    let snap_root = workspace.join(".hako-snapshots");
+    let snapshots = snapshot::list_snapshots(&snap_root).map_err(|err| {
+        eprintln!("スナップショット一覧の取得に失敗しました: {}", err);
+        eprintln!(
+            "ヒント: フォルダの権限を確認するか、`hako-guard snapshot {}` で作成してください。",
+            workspace.display()
+        );
+        1
+    })?;
+    let audit_file = workspace.join(".hako-audit/audit.jsonl");
+    let audit_read =
+        audit::read_recent_events_with_rotations(&audit_file, audit::DEFAULT_MAX_GENERATIONS, 5)
+            .map_err(|err| {
+                eprintln!("監査ログの読み込みに失敗しました: {}", err);
+                eprintln!(
+                    "ヒント: 監査ログが壊れている場合は `--file` で別ファイルを指定できます。"
+                );
+                1
+            })?;
+
+    println!("=== hako-guard status ===");
+    println!("ワークスペース: {}", workspace.display());
+    println!(
+        "予算(日付 {}): 残り {} / {} 回, 残り {} / {} 円 (使用 {} 回 / {} 円)",
+        budget.date_key(),
+        budget.remaining_runs(),
+        budget.daily_run_limit(),
+        budget.remaining_yen(),
+        budget.daily_yen_limit(),
+        budget.runs_used(),
+        budget.yen_used(),
+    );
+
+    if let Some(latest) = snapshots.first() {
+        println!(
+            "最新スナップショット: {} ({} 件) {}",
+            latest.id,
+            latest.file_count,
+            latest.path.display()
+        );
+        println!("スナップショット総数: {} 件", snapshots.len());
+    } else {
+        println!("最新スナップショット: なし");
+        println!(
+            "ヒント: `hako-guard snapshot {}` で復元ポイントを作成できます。",
+            workspace.display()
+        );
+    }
+
+    if let Some(last) = audit_read.events.first() {
+        let (date, time) = format_unix_datetime(last.ts_unix);
+        println!(
+            "最新監査イベント: {} {} / {} / {}",
+            date,
+            time,
+            plain_event_kind(&last.event_kind),
+            plain_decision(&last.decision)
+        );
+        println!("監査イベント表示: 直近 {} 件", audit_read.events.len());
+    } else {
+        println!("最新監査イベント: なし");
+    }
+    if audit_read.skipped_lines > 0 {
+        println!(
+            "注意: 読み取れなかった監査ログ行が {} 件あります。",
+            audit_read.skipped_lines
+        );
+    }
+    println!("次の一手: 問題があれば `hako-guard undo --workspace {}`、実行前の確認は `hako-guard serve --workspace {} --port 18420`", workspace.display(), workspace.display());
+    Ok(())
+}
+
+fn cmd_undo(args: &[String]) -> Result<(), i32> {
+    let mut workspace = PathBuf::from("./demo-box");
+    let mut list_only = false;
+    let mut snapshot_dir: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--workspace" if i + 1 < args.len() => {
+                workspace = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            a if a.starts_with("--workspace=") => {
+                workspace = PathBuf::from(a.trim_start_matches("--workspace="));
+                i += 1;
+            }
+            "--snapshot" if i + 1 < args.len() => {
+                snapshot_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            a if a.starts_with("--snapshot=") => {
+                snapshot_dir = Some(PathBuf::from(a.trim_start_matches("--snapshot=")));
+                i += 1;
+            }
+            "--list" => {
+                list_only = true;
+                i += 1;
+            }
+            "--lang" if i + 1 < args.len() => {
+                i += 2;
+            }
+            a if a.starts_with("--lang=") => {
+                let _ = a;
+                i += 1;
+            }
+            "--help" | "-h" => {
+                print_usage();
+                return Err(0);
+            }
+            a if a.starts_with('-') => {
+                eprintln!("不明な引数です: {}", a);
+                eprintln!("ヒント: `hako-guard undo --workspace <DIR>` の形で実行してください。");
+                return Err(2);
+            }
+            _ => {
+                workspace = PathBuf::from(&args[i]);
+                i += 1;
+            }
+        }
+    }
+
+    let snap_root = workspace.join(".hako-snapshots");
+    let snapshots = snapshot::list_snapshots(&snap_root).map_err(|err| {
+        eprintln!("スナップショット一覧の取得に失敗しました: {}", err);
+        eprintln!("ヒント: ワークスペースのパスを確認してください。");
+        1
+    })?;
+
+    if list_only {
+        if snapshots.is_empty() {
+            println!("スナップショットはありません。");
+            println!(
+                "ヒント: `hako-guard snapshot {}` で復元ポイントを作成できます。",
+                workspace.display()
+            );
+        } else {
+            println!("利用可能なスナップショット（新しい順）:");
+            for rec in &snapshots {
+                println!("{} ({} 件) {}", rec.id, rec.file_count, rec.path.display());
+            }
+            println!(
+                "ヒント: `hako-guard undo --workspace {}` で最新を復元できます。",
+                workspace.display()
+            );
+        }
+        return Ok(());
+    }
+
+    let target = if let Some(dir) = snapshot_dir {
+        dir
+    } else if let Some(latest) = snapshots.first() {
+        latest.path.clone()
+    } else {
+        eprintln!("復元できるスナップショットがありません。");
+        eprintln!(
+            "ヒント: 先に `hako-guard snapshot {}` で復元ポイントを作成してください。",
+            workspace.display()
+        );
+        return Err(1);
+    };
+
+    if !workspace.exists() {
+        std::fs::create_dir_all(&workspace).map_err(|err| {
+            eprintln!("ワークスペースの作成に失敗しました: {}", err);
+            1
+        })?;
+    }
+
+    match snapshot::restore_snapshot(&target, &workspace) {
+        Ok(n) => {
+            println!("Undo（完全復元）完了: {} 件", n);
+            println!("復元元: {}", target.display());
+            println!("ワークスペース: {}", workspace.display());
+            println!(
+                "ヒント: 状態確認は `hako-guard status --workspace {}`",
+                workspace.display()
+            );
+            Ok(())
+        }
+        Err(err) => {
+            eprintln!("復元に失敗しました: {}", err);
+            eprintln!("ヒント: スナップショットのパスとワークスペースを確認してください。一覧は `hako-guard undo --workspace {} --list`", workspace.display());
+            Err(1)
+        }
+    }
+}
+
+fn print_run_hints(report: &runner::RunReport) {
+    let mut hints: Vec<&str> = Vec::new();
+    if report.budget_blocked {
+        hints.push("予算超過: `hako-guard status --workspace <DIR>` で残量を確認し、必要なら日次上限の見直しや翌日まで待ってください。");
+    }
+    if report.estop_blocked {
+        hints.push(
+            "緊急停止中: ブラウザUIの緊急停止解除、または状態を確認してから再実行してください。",
+        );
+    }
+    if report.timed_out {
+        hints.push("タイムアウト: `--timeout <秒>` を大きくするか、コマンドが途中で止まっていないか確認してください。");
+    }
+    let joined = report.violations.join("\n");
+    if joined.contains("保護") || joined.contains("protect") || joined.contains("allowed") {
+        hints.push("保護パス違反: ワークスペース内のファイルだけを対象にしてください。`status` で対象フォルダを確認できます。");
+    }
+    if joined.contains("秘密")
+        || joined.contains("secret")
+        || joined.contains("key")
+        || joined.contains("token")
+    {
+        hints.push("秘密情報の可能性: APIキー/トークンをファイルや出力から除去してから再実行してください。");
+    }
+    if !report.inspection_passed {
+        hints.push("検査不合格: 変更内容を確認し、必要なら `hako-guard undo --workspace <DIR>` で復元できます。");
+    }
+    if hints.is_empty() {
+        return;
+    }
+    println!("ヒント:");
+    for hint in hints {
+        println!("  - {}", hint);
+    }
+}
+
+fn cmd_init(args: &[String]) -> Result<(), i32> {
+    let mut dir = PathBuf::from(".");
+    let mut force = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" if i + 1 < args.len() => {
+                dir = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--force" => {
+                force = true;
+                i += 1;
+            }
+            other if other.starts_with("--dir=") => {
+                dir = PathBuf::from(other.trim_start_matches("--dir="));
+                i += 1;
+            }
+            other => {
+                eprintln!("不明な引数です: {}", other);
+                return Err(2);
+            }
+        }
+    }
+
+    match config::init_layout(&dir, force) {
+        Ok(created) => {
+            println!("初期化が完了しました。");
+            for path in created {
+                println!("  - {}", path.display());
+            }
+            println!("次の確認: hako-guard doctor --dir {}", dir.display());
+            Ok(())
+        }
+        Err(err) => {
+            eprintln!("初期化に失敗しました: {}", err);
+            Err(1)
+        }
+    }
+}
+
+fn cmd_doctor(args: &[String]) -> Result<(), i32> {
+    let mut dir = PathBuf::from(".");
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" if i + 1 < args.len() => {
+                dir = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            other if other.starts_with("--dir=") => {
+                dir = PathBuf::from(other.trim_start_matches("--dir="));
+                i += 1;
+            }
+            other => {
+                eprintln!("不明な引数です: {}", other);
+                return Err(2);
+            }
+        }
+    }
+
+    let report = config::doctor(&dir);
+    print!("{}", config::render_doctor_report(&report));
+    if report.has_error() {
+        Err(1)
+    } else {
+        Ok(())
     }
 }
 
@@ -356,8 +736,11 @@ fn cmd_support_bundle(args: &[String]) -> Result<(), i32> {
 }
 
 fn print_usage() {
+    let _lang = env::var("HAKO_GUARD_LANG").unwrap_or_else(|_| "ja".to_string());
     println!("hako-guard — 非エンジニア向けローカル外部ガバナー (MVP)");
     println!("使い方:");
+    println!("  hako-guard status [--workspace <DIR>]         # 状態の要約を表示");
+    println!("  hako-guard undo [--workspace <DIR>]           # 最新スナップショットへ安全に戻す");
     println!("  hako-guard serve --workspace <DIR> --port <PORT>");
     println!("  hako-guard snapshot <WORKSPACE_DIR>");
     println!("  hako-guard restore <SNAPSHOT_DIR> <WORKSPACE_DIR>");
@@ -366,6 +749,13 @@ fn print_usage() {
     println!("  hako-guard log [--limit N] [--file <AUDIT_JSONL>]");
     println!("  hako-guard run [--workspace <DIR>] [--timeout <SECS>] [--auto-rollback] -- <CMD> [ARGS...]");
     println!("  hako-guard support-bundle [--workspace <DIR>] [--out <FILE>]  # 診断情報を秘密マスクして出力");
+    println!("  hako-guard init [--dir <PATH>] [--force]");
+    println!("  hako-guard doctor [--dir <PATH>]");
+    println!();
+    println!("ヒント:");
+    println!("  - まず `status` で状態を確認し、問題があれば `undo` で直前の状態に戻せます。");
+    println!("  - ブラウザUI: `serve --workspace ./demo-box --port 18420`");
+    println!("  - 表示言語: 既定は日本語（--lang ja / HAKO_GUARD_LANG=ja）");
 }
 
 fn print_audit_events(read: &audit::AuditRead) {

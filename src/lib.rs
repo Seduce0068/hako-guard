@@ -1,5 +1,6 @@
 pub mod audit;
 pub mod budget;
+pub mod config;
 pub mod escape_hatch;
 pub mod guard;
 pub mod inspector;
