@@ -1339,6 +1339,430 @@ pub fn export_csv(events: &[AuditEvent]) -> String {
     out
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 監査ログ保持ポリシー。`None` の項目は評価しない。
+pub struct AuditRetentionPolicy {
+    /// 現在時刻から見て保持する最大秒数（超過した古いログが削除候補）。
+    pub max_age_secs: Option<u64>,
+    /// 保持する監査ログファイル数の上限（現行 + ローテーション世代）。
+    pub max_files: Option<usize>,
+    /// 監査ログ合計サイズの上限（バイト）。
+    pub max_total_bytes: Option<u64>,
+}
+
+impl AuditRetentionPolicy {
+    /// 何も削除しないポリシー。
+    pub fn keep_all() -> Self {
+        Self {
+            max_age_secs: None,
+            max_files: None,
+            max_total_bytes: None,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.max_age_secs.is_none() && self.max_files.is_none() && self.max_total_bytes.is_none()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+/// 保持ポリシー評価で削除対象になったファイル。
+pub struct RetentionCandidate {
+    pub path: PathBuf,
+    pub generation: u32,
+    pub size_bytes: u64,
+    pub latest_ts_unix: Option<u64>,
+    pub reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+/// 保持ポリシー評価結果（dry-run プレビュー）。
+pub struct RetentionPlan {
+    pub scanned_files: usize,
+    pub kept_files: usize,
+    pub total_bytes: u64,
+    pub reclaimable_bytes: u64,
+    pub candidates: Vec<RetentionCandidate>,
+    pub dry_run: bool,
+}
+
+impl RetentionPlan {
+    pub fn is_noop(&self) -> bool {
+        self.candidates.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+/// パージ実行結果。
+pub struct RetentionApplyReport {
+    pub plan: RetentionPlan,
+    pub deleted_files: usize,
+    pub deleted_bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+struct AuditFileEntry {
+    path: PathBuf,
+    generation: u32, // 0 = current
+    size_bytes: u64,
+    latest_ts_unix: Option<u64>,
+}
+
+impl AuditLog {
+    /// 保持ポリシーを dry-run 評価する。ファイルは変更しない。
+    pub fn plan_retention(
+        &self,
+        policy: &AuditRetentionPolicy,
+        now_unix: u64,
+    ) -> io::Result<RetentionPlan> {
+        self.plan_retention_impl(policy, now_unix, true)
+    }
+
+    /// 保持ポリシーを評価し、対象ファイルを安全に削除する。
+    pub fn apply_retention(
+        &self,
+        policy: &AuditRetentionPolicy,
+        now_unix: u64,
+    ) -> io::Result<RetentionApplyReport> {
+        let plan = self.plan_retention_impl(policy, now_unix, false)?;
+        let mut deleted_files = 0usize;
+        let mut deleted_bytes = 0u64;
+        for c in &plan.candidates {
+            // 再検証してから削除（TOCTOU軽減・symlink拒否）
+            ensure_deletable_audit_file(&self.workspace_root, &self.path, &c.path)?;
+            match fs::remove_file(&c.path) {
+                Ok(()) => {
+                    deleted_files += 1;
+                    deleted_bytes = deleted_bytes.saturating_add(c.size_bytes);
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(RetentionApplyReport {
+            plan,
+            deleted_files,
+            deleted_bytes,
+        })
+    }
+
+    fn plan_retention_impl(
+        &self,
+        policy: &AuditRetentionPolicy,
+        now_unix: u64,
+        dry_run: bool,
+    ) -> io::Result<RetentionPlan> {
+        let _ = self.validate_log_location()?;
+        let entries = collect_audit_files(&self.workspace_root, &self.path)?;
+        let total_bytes = entries
+            .iter()
+            .fold(0u64, |a, e| a.saturating_add(e.size_bytes));
+        let mut candidates: Vec<RetentionCandidate> = Vec::new();
+        let mut marked: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+
+        if !policy.is_empty() {
+            // 日数超過（古いもの）。current(0)も対象になり得るが、明示ポリシー時のみ。
+            if let Some(max_age) = policy.max_age_secs {
+                for e in &entries {
+                    if let Some(ts) = e.latest_ts_unix {
+                        let age = now_unix.saturating_sub(ts);
+                        if age > max_age {
+                            mark_candidate(
+                                &mut candidates,
+                                &mut marked,
+                                e,
+                                "max_age_secs".to_string(),
+                            );
+                        }
+                    } else {
+                        // タイムスタンプ不明ファイルは保持日数判定不能。フェイルクローズで削除しない。
+                    }
+                }
+            }
+
+            // 世代/ファイル数上限: 新しい順に残し、超過する古い世代を削除。
+            if let Some(max_files) = policy.max_files {
+                let mut sorted = entries.clone();
+                sorted.sort_by_key(|a| a.generation); // 0=current,1=newer rotated
+                if sorted.len() > max_files {
+                    for e in sorted.iter().skip(max_files) {
+                        mark_candidate(&mut candidates, &mut marked, e, "max_files".to_string());
+                    }
+                }
+            }
+
+            // 合計サイズ上限: 古い世代から削減。
+            if let Some(max_total) = policy.max_total_bytes {
+                let mut remaining = total_bytes;
+                if remaining > max_total {
+                    let mut sorted = entries.clone();
+                    sorted.sort_by_key(|b| std::cmp::Reverse(b.generation)); // oldest first
+                    for e in &sorted {
+                        if remaining <= max_total {
+                            break;
+                        }
+                        if marked.contains(&e.generation) {
+                            remaining = remaining.saturating_sub(e.size_bytes);
+                            continue;
+                        }
+                        mark_candidate(
+                            &mut candidates,
+                            &mut marked,
+                            e,
+                            "max_total_bytes".to_string(),
+                        );
+                        remaining = remaining.saturating_sub(e.size_bytes);
+                    }
+                }
+            }
+        }
+
+        // 決定論的順序
+        candidates.sort_by(|a, b| b.generation.cmp(&a.generation).then(a.path.cmp(&b.path)));
+        let reclaimable_bytes = candidates
+            .iter()
+            .fold(0u64, |a, c| a.saturating_add(c.size_bytes));
+        let kept_files = entries.len().saturating_sub(candidates.len());
+        Ok(RetentionPlan {
+            scanned_files: entries.len(),
+            kept_files,
+            total_bytes,
+            reclaimable_bytes,
+            candidates,
+            dry_run,
+        })
+    }
+}
+
+fn mark_candidate(
+    out: &mut Vec<RetentionCandidate>,
+    marked: &mut std::collections::BTreeSet<u32>,
+    e: &AuditFileEntry,
+    reason: String,
+) {
+    if marked.insert(e.generation) {
+        out.push(RetentionCandidate {
+            path: e.path.clone(),
+            generation: e.generation,
+            size_bytes: e.size_bytes,
+            latest_ts_unix: e.latest_ts_unix,
+            reasons: vec![reason],
+        });
+    } else if let Some(c) = out.iter_mut().find(|c| c.generation == e.generation) {
+        if !c.reasons.iter().any(|r| r == &reason) {
+            c.reasons.push(reason);
+        }
+    }
+}
+
+fn collect_audit_files(workspace_root: &Path, log_path: &Path) -> io::Result<Vec<AuditFileEntry>> {
+    let log_abs = validate_audit_file_for_retention(workspace_root, log_path)?;
+    let parent = log_abs.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "監査ログの親ディレクトリがありません",
+        )
+    })?;
+    let base_name = log_abs
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "監査ログ名が不正です"))?
+        .to_string();
+
+    let mut out = Vec::new();
+    let dir_meta = match fs::symlink_metadata(parent) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(out),
+        Err(err) => return Err(err),
+    };
+    if dir_meta.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "監査ログディレクトリにシンボリックリンクは使えません",
+        ));
+    }
+    if !dir_meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "監査ログディレクトリが不正です",
+        ));
+    }
+
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let generation = if name == base_name {
+            0u32
+        } else if let Some(suffix) = name.strip_prefix(&format!("{}.", base_name)) {
+            match suffix.parse::<u32>() {
+                Ok(n) if n >= 1 => n,
+                _ => continue,
+            }
+        } else {
+            continue;
+        };
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "監査ログにシンボリックリンクは使えません",
+            ));
+        }
+        if !meta.is_file() {
+            // ディレクトリ等が紛れ込んでいたら安全側で拒否
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "監査ログ対象に通常ファイル以外が含まれています",
+            ));
+        }
+        // 境界チェック: 正規化後に workspace/log dir 配下であること
+        ensure_deletable_audit_file(workspace_root, log_path, &path)?;
+        let latest_ts_unix = latest_event_ts_unix(&path)?;
+        out.push(AuditFileEntry {
+            path,
+            generation,
+            size_bytes: meta.len(),
+            latest_ts_unix,
+        });
+    }
+    out.sort_by_key(|a| a.generation);
+    Ok(out)
+}
+
+fn latest_event_ts_unix(path: &Path) -> io::Result<Option<u64>> {
+    let content = fs::read_to_string(path)?;
+    let mut latest = None;
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let event = parse_event_line(line).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "監査ログの内容が破損しています")
+        })?;
+        latest = Some(match latest {
+            Some(prev) => std::cmp::max(prev, event.ts_unix),
+            None => event.ts_unix,
+        });
+    }
+    Ok(latest)
+}
+
+fn validate_audit_file_for_retention(
+    workspace_root: &Path,
+    log_path: &Path,
+) -> io::Result<PathBuf> {
+    // AuditLogの検証ロジックを再利用するため一時インスタンス相当の検証を行う
+    let current_dir = std::env::current_dir()?;
+    let workspace_abs = if workspace_root.is_absolute() {
+        normalize_lexical(workspace_root)
+    } else {
+        normalize_lexical(&current_dir.join(workspace_root))
+    };
+    let log_abs = if log_path.is_absolute() {
+        normalize_lexical(log_path)
+    } else {
+        normalize_lexical(&current_dir.join(log_path))
+    };
+    let canonical_root = canonicalize_allow_missing(&workspace_abs).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "監査ログの作業フォルダを確認できません",
+        )
+    })?;
+    let _ = log_abs
+        .strip_prefix(&workspace_abs)
+        .or_else(|_| log_abs.strip_prefix(&canonical_root))
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "監査ログは作業フォルダの外に保存できません",
+            )
+        })?;
+    Ok(log_abs)
+}
+
+fn ensure_deletable_audit_file(
+    workspace_root: &Path,
+    log_path: &Path,
+    candidate: &Path,
+) -> io::Result<()> {
+    let log_abs = validate_audit_file_for_retention(workspace_root, log_path)?;
+    let base_name = log_abs
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "監査ログ名が不正です"))?;
+    let parent = log_abs.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "監査ログの親ディレクトリがありません",
+        )
+    })?;
+
+    let cand_abs = if candidate.is_absolute() {
+        normalize_lexical(candidate)
+    } else {
+        normalize_lexical(&std::env::current_dir()?.join(candidate))
+    };
+    if cand_abs.parent() != Some(parent) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "監査ログディレクトリ外のファイルは削除できません",
+        ));
+    }
+    let name = cand_abs
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "監査ログ名が不正です"))?;
+    let is_match = if name == base_name {
+        true
+    } else if let Some(suffix) = name.strip_prefix(&format!("{}.", base_name)) {
+        matches!(suffix.parse::<u32>(), Ok(n) if n >= 1)
+    } else {
+        false
+    };
+    if !is_match {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "監査ログ以外のファイルは削除できません",
+        ));
+    }
+    let meta = fs::symlink_metadata(&cand_abs)?;
+    if meta.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "監査ログにシンボリックリンクは使えません",
+        ));
+    }
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "監査ログ対象が通常ファイルではありません",
+        ));
+    }
+    // workspace境界も再確認
+    let current_dir = std::env::current_dir()?;
+    let workspace_abs = if workspace_root.is_absolute() {
+        normalize_lexical(workspace_root)
+    } else {
+        normalize_lexical(&current_dir.join(workspace_root))
+    };
+    let canonical_root = canonicalize_allow_missing(&workspace_abs).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "監査ログの作業フォルダを確認できません",
+        )
+    })?;
+    if !cand_abs.starts_with(&workspace_abs) && !cand_abs.starts_with(&canonical_root) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "監査ログは作業フォルダの外に保存できません",
+        ));
+    }
+    Ok(())
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1996,5 +2420,207 @@ b00361a396177a9cb410ff61f20015ad"
         let json = export_json(&events);
         assert!(!json.contains("sk-proj-1234567890abcdef"));
         assert!(json.contains("[REDACTED]"));
+    }
+
+    fn make_event(ts: u64, detail: &str) -> AuditEvent {
+        AuditEvent::new("run", "allow", "ok", "test", detail).with_timestamp(ts)
+    }
+
+    #[test]
+    fn retention_empty_dir_is_noop() {
+        let layout = AuditTestLayout::new();
+        let ws = layout.workspace();
+        let log = AuditLog::new(&ws);
+        let plan = log
+            .plan_retention(
+                &AuditRetentionPolicy {
+                    max_age_secs: Some(10),
+                    max_files: Some(1),
+                    max_total_bytes: Some(1),
+                },
+                1_000,
+            )
+            .unwrap();
+        assert!(plan.is_noop());
+        assert_eq!(plan.scanned_files, 0);
+        assert_eq!(plan.kept_files, 0);
+    }
+
+    #[test]
+    fn retention_dry_run_does_not_delete_and_boundary_is_inclusive() {
+        let layout = AuditTestLayout::new();
+        let ws = layout.workspace();
+        let log = AuditLog::new(&ws).with_rotation_limits(10_000, 5);
+        let base = log.path().to_path_buf();
+        fs::create_dir_all(base.parent().unwrap()).unwrap();
+        // rotated .1 has old+new timestamps (latest 200), current has 200
+        fs::write(
+            rotation_path(&base, 1).unwrap(),
+            encode_event_line(&make_event(100, "old"))
+                + "\n"
+                + &encode_event_line(&make_event(200, "new"))
+                + "\n",
+        )
+        .unwrap();
+        fs::write(&base, encode_event_line(&make_event(200, "current")) + "\n").unwrap();
+
+        let policy = AuditRetentionPolicy {
+            max_age_secs: Some(100),
+            max_files: None,
+            max_total_bytes: None,
+        };
+        // age == 100 => keep (boundary)
+        let plan = log.plan_retention(&policy, 300).unwrap();
+        assert!(
+            plan.is_noop(),
+            "boundary should be kept: {:?}",
+            plan.candidates
+        );
+        assert!(rotation_path(&base, 1).unwrap().exists());
+        assert!(base.exists());
+
+        // age == 101 => expire
+        let plan2 = log.plan_retention(&policy, 301).unwrap();
+        assert!(!plan2.is_noop());
+        // dry-run: files still exist
+        assert!(rotation_path(&base, 1).unwrap().exists());
+        assert!(base.exists());
+        let report = log.apply_retention(&policy, 301).unwrap();
+        assert!(report.deleted_files >= 1);
+        for c in &report.plan.candidates {
+            assert!(!c.path.exists());
+        }
+    }
+
+    #[test]
+    fn retention_selects_oldest_by_file_count_and_total_bytes() {
+        let layout = AuditTestLayout::new();
+        let ws = layout.workspace();
+        let log = AuditLog::new(&ws).with_rotation_limits(10_000, 10);
+        let base = log.path().to_path_buf();
+        fs::create_dir_all(base.parent().unwrap()).unwrap();
+        fs::write(&base, encode_event_line(&make_event(300, "c0")) + "\n").unwrap();
+        fs::write(
+            rotation_path(&base, 1).unwrap(),
+            encode_event_line(&make_event(200, "c1")) + "\n",
+        )
+        .unwrap();
+        fs::write(
+            rotation_path(&base, 2).unwrap(),
+            encode_event_line(&make_event(100, "c2")) + "\n",
+        )
+        .unwrap();
+
+        let plan = log
+            .plan_retention(
+                &AuditRetentionPolicy {
+                    max_age_secs: None,
+                    max_files: Some(2),
+                    max_total_bytes: None,
+                },
+                300,
+            )
+            .unwrap();
+        assert_eq!(plan.scanned_files, 3);
+        assert_eq!(plan.candidates.len(), 1);
+        assert_eq!(plan.candidates[0].generation, 2);
+        assert!(plan.candidates[0].reasons.iter().any(|r| r == "max_files"));
+
+        let total = fs::metadata(&base).unwrap().len()
+            + fs::metadata(rotation_path(&base, 1).unwrap())
+                .unwrap()
+                .len()
+            + fs::metadata(rotation_path(&base, 2).unwrap())
+                .unwrap()
+                .len();
+        let keep_two = total
+            - fs::metadata(rotation_path(&base, 2).unwrap())
+                .unwrap()
+                .len();
+        let plan2 = log
+            .plan_retention(
+                &AuditRetentionPolicy {
+                    max_age_secs: None,
+                    max_files: None,
+                    max_total_bytes: Some(keep_two),
+                },
+                300,
+            )
+            .unwrap();
+        assert_eq!(plan2.candidates.len(), 1);
+        assert_eq!(plan2.candidates[0].generation, 2);
+        assert!(plan2.candidates[0]
+            .reasons
+            .iter()
+            .any(|r| r == "max_total_bytes"));
+
+        let report = log
+            .apply_retention(
+                &AuditRetentionPolicy {
+                    max_age_secs: None,
+                    max_files: Some(2),
+                    max_total_bytes: None,
+                },
+                300,
+            )
+            .unwrap();
+        assert_eq!(report.deleted_files, 1);
+        assert!(base.exists());
+        assert!(rotation_path(&base, 1).unwrap().exists());
+        assert!(!rotation_path(&base, 2).unwrap().exists());
+    }
+
+    #[test]
+    fn retention_rejects_symlink_and_outside_paths_fail_closed() {
+        let layout = AuditTestLayout::new();
+        let ws = layout.workspace();
+        let log = AuditLog::new(&ws).with_rotation_limits(10_000, 5);
+        let base = log.path().to_path_buf();
+        fs::create_dir_all(base.parent().unwrap()).unwrap();
+        fs::write(&base, encode_event_line(&make_event(100, "ok")) + "\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside = ws.parent().unwrap().join("audit-ret-outside.jsonl");
+            fs::write(&outside, encode_event_line(&make_event(1, "x")) + "\n").unwrap();
+            let link = rotation_path(&base, 1).unwrap();
+            symlink(&outside, &link).unwrap();
+            let err = log
+                .plan_retention(
+                    &AuditRetentionPolicy {
+                        max_age_secs: Some(0),
+                        max_files: None,
+                        max_total_bytes: None,
+                    },
+                    200,
+                )
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+            fs::remove_file(&link).unwrap();
+            fs::remove_file(&outside).unwrap();
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let layout2 = AuditTestLayout::new();
+            let ws2 = layout2.workspace();
+            let outside = ws2.parent().unwrap().join("outside-audit-dir");
+            fs::create_dir_all(&outside).unwrap();
+            symlink(&outside, ws2.join(AUDIT_DIR_NAME)).unwrap();
+            let log2 = AuditLog::new(&ws2);
+            let err = log2
+                .plan_retention(&AuditRetentionPolicy::keep_all(), 0)
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        }
+
+        let rogue = base.parent().unwrap().join("rogue.txt");
+        fs::write(&rogue, "x").unwrap();
+        let err =
+            ensure_deletable_audit_file(log.workspace_root(), log.path(), &rogue).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(rogue.exists());
     }
 }
