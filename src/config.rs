@@ -21,6 +21,8 @@ pub struct GuardConfig {
     pub snapshot_keep_generations: u32,
     pub audit_log_file: String,
     pub budget_file: String,
+    /// コマンド許可リストプロファイル（strict/standard/permissive）。
+    pub command_allowlist_profile: String,
 }
 
 impl Default for GuardConfig {
@@ -35,6 +37,9 @@ impl Default for GuardConfig {
             snapshot_keep_generations: 20,
             audit_log_file: ".hako-audit/audit.jsonl".to_string(),
             budget_file: ".hako-budget.state".to_string(),
+            command_allowlist_profile: crate::guard::CommandAllowlistProfile::default_profile()
+                .as_str()
+                .to_string(),
         }
     }
 }
@@ -84,6 +89,7 @@ impl GuardConfig {
         let mut seen_snapshot_keep_generations = false;
         let mut seen_audit_log_file = false;
         let mut seen_budget_file = false;
+        let mut seen_command_allowlist_profile = false;
 
         for (line_no, raw_line) in content.lines().enumerate() {
             let line = raw_line.trim();
@@ -135,6 +141,10 @@ impl GuardConfig {
                     cfg.budget_file = value;
                     seen_budget_file = true;
                 }
+                "command_allowlist_profile" => {
+                    cfg.command_allowlist_profile = value;
+                    seen_command_allowlist_profile = true;
+                }
                 _ => {
                     return Err(ConfigError::Parse(format!(
                         "{}行目: 未対応の設定項目です: {}",
@@ -157,6 +167,7 @@ impl GuardConfig {
             seen_snapshot_keep_generations,
             seen_audit_log_file,
             seen_budget_file,
+            seen_command_allowlist_profile,
         );
 
         cfg.validate()?;
@@ -197,6 +208,10 @@ impl GuardConfig {
         out.push_str(&format!(
             "budget_file = {}\n",
             quote_value(&self.budget_file)
+        ));
+        out.push_str(&format!(
+            "command_allowlist_profile = {}\n",
+            quote_value(&self.command_allowlist_profile)
         ));
         out
     }
@@ -265,6 +280,10 @@ impl GuardConfig {
             ("snapshot_dir", self.snapshot_dir.as_str()),
             ("audit_log_file", self.audit_log_file.as_str()),
             ("budget_file", self.budget_file.as_str()),
+            (
+                "command_allowlist_profile",
+                self.command_allowlist_profile.as_str(),
+            ),
         ] {
             if let Some(kind) = detect_secret(value) {
                 return Err(ConfigError::Validation(format!(
@@ -272,6 +291,16 @@ impl GuardConfig {
                     name, kind
                 )));
             }
+        }
+
+        // fail-closed: unknown profile is rejected.
+        if crate::guard::CommandAllowlistProfile::parse_name(&self.command_allowlist_profile)
+            .is_none()
+        {
+            return Err(ConfigError::Validation(format!(
+                "command_allowlist_profile が不正です（strict/standard/permissive を指定してください）: {}",
+                self.command_allowlist_profile
+            )));
         }
         Ok(())
     }
@@ -886,6 +915,8 @@ mod tests {
         let text = fs::read_to_string(&path).expect("read");
         assert!(text.contains("daily_run_limit = 20"));
         assert!(text.contains("workspace_path = \".\""));
+        assert!(text.contains("command_allowlist_profile = \"standard\""));
+        assert_eq!(loaded.command_allowlist_profile, "standard");
     }
 
     #[test]
@@ -901,6 +932,22 @@ mod tests {
 
         let err = GuardConfig::parse("estop_file = \"unterminated\n").unwrap_err();
         assert!(err.to_string().contains("引用符"));
+    }
+
+    #[test]
+    fn parse_rejects_unknown_command_allowlist_profile_fail_closed() {
+        let err = GuardConfig::parse("command_allowlist_profile = \"dev\"\n").unwrap_err();
+        assert!(err.to_string().contains("command_allowlist_profile"));
+        assert!(err.to_string().contains("strict/standard/permissive"));
+
+        let err = GuardConfig::parse("command_allowlist_profile = \"\"\n").unwrap_err();
+        assert!(err.to_string().contains("command_allowlist_profile"));
+
+        let ok = GuardConfig::parse("command_allowlist_profile = \"strict\"\n").expect("strict");
+        assert_eq!(ok.command_allowlist_profile, "strict");
+        let ok =
+            GuardConfig::parse("command_allowlist_profile = \"permissive\"\n").expect("permissive");
+        assert_eq!(ok.command_allowlist_profile, "permissive");
     }
 
     #[test]
