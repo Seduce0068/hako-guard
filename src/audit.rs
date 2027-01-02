@@ -784,6 +784,175 @@ fn current_unix_secs() -> u64 {
         .as_secs()
 }
 
+/// 監査ログ検索条件。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AuditQuery {
+    /// イベント種別フィルタ（大文字小文字無視の部分一致）。
+    pub kind: Option<String>,
+    /// 結果/decision フィルタ（大文字小文字無視の部分一致）。
+    pub decision: Option<String>,
+    /// 任意フィールド横断のキーワード（大文字小文字無視の部分一致）。
+    pub keyword: Option<String>,
+    /// 返す最大件数（0 は 0 件）。
+    pub limit: usize,
+}
+
+impl AuditQuery {
+    /// 条件に一致するかを判定する。
+    pub fn matches(&self, event: &AuditEvent) -> bool {
+        if let Some(kind) = &self.kind {
+            if !contains_ignore_ascii_case(&event.event_kind, kind) {
+                return false;
+            }
+        }
+        if let Some(decision) = &self.decision {
+            if !contains_ignore_ascii_case(&event.decision, decision) {
+                return false;
+            }
+        }
+        if let Some(keyword) = &self.keyword {
+            let hay = [
+                event.event_kind.as_str(),
+                event.action.as_str(),
+                event.decision.as_str(),
+                event.reason.as_str(),
+                event.detail.as_str(),
+            ];
+            if !hay.iter().any(|v| contains_ignore_ascii_case(v, keyword)) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.len() > h.len() {
+        return false;
+    }
+    for i in 0..=h.len() - n.len() {
+        if h[i..i + n.len()]
+            .iter()
+            .zip(n.iter())
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// 現行ログ（必要ならローテーション分も含む）を読み、条件で絞り込む。
+pub fn query_events_with_rotations(
+    path: &Path,
+    max_generations: usize,
+    query: &AuditQuery,
+) -> io::Result<AuditRead> {
+    let mut events = Vec::new();
+    let mut skipped_lines = 0usize;
+    let mut valid_lines = 0usize;
+    if max_generations > 0 {
+        for generation in (1..=max_generations).rev() {
+            let Some(generation_path) = rotation_path(path, generation) else {
+                continue;
+            };
+            let (older, skipped, valid) = read_single_file(&generation_path)?;
+            for ev in older {
+                if query.matches(&ev) {
+                    events.push(ev);
+                }
+            }
+            skipped_lines += skipped;
+            valid_lines += valid;
+        }
+    }
+    let (current, skipped, valid) = read_single_file(path)?;
+    for ev in current {
+        if query.matches(&ev) {
+            events.push(ev);
+        }
+    }
+    skipped_lines += skipped;
+    valid_lines += valid;
+    if events.len() > query.limit {
+        events = events.split_off(events.len() - query.limit);
+    }
+    Ok(AuditRead {
+        events,
+        skipped_lines,
+        valid_lines,
+    })
+}
+
+/// 監査イベント一覧を JSON 配列としてエクスポートする（再リダクション適用）。
+pub fn export_json(events: &[AuditEvent]) -> String {
+    let mut out = String::from("[\n");
+    for (i, event) in events.iter().enumerate() {
+        let sanitized = sanitize_event(event);
+        let line = encode_event_line(&sanitized);
+        out.push_str("  ");
+        out.push_str(&line);
+        if i + 1 < events.len() {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    out.push(']');
+    out.push('\n');
+    out
+}
+
+fn csv_escape(value: &str) -> String {
+    // Re-apply redaction before export.
+    let redacted = escape_hatch::redact_diagnostic_log(value);
+    let mut safe = redacted;
+    if let Some(first) = safe.chars().next() {
+        if matches!(first, '=' | '+' | '-' | '@' | '\t' | '\r') {
+            safe.insert(0, '\'');
+        }
+    }
+    let needs_quote =
+        safe.contains(',') || safe.contains('"') || safe.contains('\n') || safe.contains('\r');
+    if needs_quote {
+        let mut out = String::from("\"");
+        for ch in safe.chars() {
+            if ch == '"' {
+                out.push_str("\"\"");
+            } else {
+                out.push(ch);
+            }
+        }
+        out.push('"');
+        out
+    } else {
+        safe
+    }
+}
+
+/// 監査イベント一覧を CSV としてエクスポートする（再リダクション + 数式インジェクション対策）。
+pub fn export_csv(events: &[AuditEvent]) -> String {
+    let mut out = String::from("ts_unix,event_kind,action,decision,reason,detail\n");
+    for event in events {
+        let sanitized = sanitize_event(event);
+        let row = [
+            sanitized.ts_unix.to_string(),
+            csv_escape(&sanitized.event_kind),
+            csv_escape(&sanitized.action),
+            csv_escape(&sanitized.decision),
+            csv_escape(&sanitized.reason),
+            csv_escape(&sanitized.detail),
+        ];
+        out.push_str(&row.join(","));
+        out.push('\n');
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1080,5 +1249,105 @@ mod tests {
         fs::write(log.path(), manual).unwrap();
         let read = log.read_recent_events(1).unwrap();
         assert_eq!(read[0].action, "あ");
+    }
+
+    #[test]
+    fn query_filters_by_kind_decision_keyword_and_limit() {
+        let layout = AuditTestLayout::new();
+        let ws = layout.workspace();
+        let log = AuditLog::new(&ws);
+        log.append(&AuditEvent::new("guard", "read", "allow", "ok", "safe"))
+            .unwrap();
+        log.append(&AuditEvent::new(
+            "guard",
+            "write",
+            "deny",
+            "blocked",
+            "secret path",
+        ))
+        .unwrap();
+        log.append(&AuditEvent::new(
+            "runner", "run", "error", "timeout", "detail",
+        ))
+        .unwrap();
+
+        let q = AuditQuery {
+            kind: Some("GUARD".to_string()),
+            decision: Some("deny".to_string()),
+            keyword: Some("SECRET".to_string()),
+            limit: 10,
+        };
+        let read = query_events_with_rotations(log.path(), DEFAULT_MAX_GENERATIONS, &q).unwrap();
+        assert_eq!(read.events.len(), 1);
+        assert_eq!(read.events[0].action, "write");
+        assert_eq!(read.skipped_lines, 0);
+
+        let q2 = AuditQuery {
+            kind: None,
+            decision: Some("allow".to_string()),
+            keyword: None,
+            limit: 1,
+        };
+        let read2 = query_events_with_rotations(log.path(), DEFAULT_MAX_GENERATIONS, &q2).unwrap();
+        assert_eq!(read2.events.len(), 1);
+        assert_eq!(read2.events[0].decision, "allow");
+    }
+
+    #[test]
+    fn query_skips_corrupted_lines_and_reports_count() {
+        let layout = AuditTestLayout::new();
+        let ws = layout.workspace();
+        let log = AuditLog::new(&ws);
+        log.append(&AuditEvent::new("guard", "read", "allow", "ok", "a"))
+            .unwrap();
+        // inject corrupted and non-json lines
+        {
+            use std::io::Write;
+            let mut f = fs::OpenOptions::new()
+                .append(true)
+                .open(log.path())
+                .unwrap();
+            f.write_all(b"not-json\n{broken\n").unwrap();
+        }
+        log.append(&AuditEvent::new("guard", "read", "allow", "ok", "b"))
+            .unwrap();
+
+        let q = AuditQuery {
+            kind: None,
+            decision: None,
+            keyword: None,
+            limit: 10,
+        };
+        let read = query_events_with_rotations(log.path(), DEFAULT_MAX_GENERATIONS, &q).unwrap();
+        assert_eq!(read.events.len(), 2);
+        assert_eq!(read.skipped_lines, 2);
+        assert_eq!(read.valid_lines, 2);
+    }
+
+    #[test]
+    fn export_csv_escapes_formula_injection_and_redacts() {
+        let events = vec![AuditEvent {
+            ts_unix: 1,
+            event_kind: "guard".to_string(),
+            action: "=SUM(A1:A2)".to_string(),
+            decision: "deny".to_string(),
+            reason: "+cmd".to_string(),
+            detail: "token=sk-proj-1234567890abcdef".to_string(),
+        }];
+        let csv = export_csv(&events);
+        let mut lines = csv.lines();
+        assert_eq!(
+            lines.next().unwrap(),
+            "ts_unix,event_kind,action,decision,reason,detail"
+        );
+        let row = lines.next().unwrap();
+        assert!(row.contains("'=SUM(A1:A2)"));
+        assert!(row.contains("'+cmd"));
+        assert!(!row.contains("sk-proj-1234567890abcdef"));
+        assert!(row.contains("[REDACTED]"));
+
+        let json = export_json(&events);
+        assert!(!json.contains("sk-proj-1234567890abcdef"));
+        assert!(json.contains("[REDACTED]"));
     }
 }

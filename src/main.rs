@@ -168,6 +168,10 @@ fn main() {
         "log" => {
             let mut limit: usize = 20;
             let mut file = PathBuf::from("./demo-box/.hako-audit/audit.jsonl");
+            let mut filter: Option<String> = None;
+            let mut kind: Option<String> = None;
+            let mut decision: Option<String> = None;
+            let mut format = "text".to_string();
             let mut i = 2;
             while i < args.len() {
                 if let Some(value) = args[i].strip_prefix("--limit=") {
@@ -176,22 +180,57 @@ fn main() {
                 } else if let Some(value) = args[i].strip_prefix("--file=") {
                     file = PathBuf::from(value);
                     i += 1;
+                } else if let Some(value) = args[i].strip_prefix("--filter=") {
+                    filter = Some(value.to_string());
+                    i += 1;
+                } else if let Some(value) = args[i].strip_prefix("--kind=") {
+                    kind = Some(value.to_string());
+                    i += 1;
+                } else if let Some(value) = args[i].strip_prefix("--decision=") {
+                    decision = Some(value.to_string());
+                    i += 1;
+                } else if let Some(value) = args[i].strip_prefix("--format=") {
+                    format = value.to_string();
+                    i += 1;
                 } else if args[i] == "--limit" && i + 1 < args.len() {
                     limit = args[i + 1].parse().unwrap_or(20);
                     i += 2;
                 } else if args[i] == "--file" && i + 1 < args.len() {
                     file = PathBuf::from(&args[i + 1]);
                     i += 2;
+                } else if args[i] == "--filter" && i + 1 < args.len() {
+                    filter = Some(args[i + 1].clone());
+                    i += 2;
+                } else if args[i] == "--kind" && i + 1 < args.len() {
+                    kind = Some(args[i + 1].clone());
+                    i += 2;
+                } else if args[i] == "--decision" && i + 1 < args.len() {
+                    decision = Some(args[i + 1].clone());
+                    i += 2;
+                } else if args[i] == "--format" && i + 1 < args.len() {
+                    format = args[i + 1].clone();
+                    i += 2;
                 } else {
                     i += 1;
                 }
             }
-            match audit::read_recent_events_with_rotations(
-                &file,
-                audit::DEFAULT_MAX_GENERATIONS,
+            let query = audit::AuditQuery {
+                kind,
+                decision,
+                keyword: filter,
                 limit,
-            ) {
-                Ok(read) => print_audit_events(&read),
+            };
+            match audit::query_events_with_rotations(&file, audit::DEFAULT_MAX_GENERATIONS, &query)
+            {
+                Ok(read) => match format.as_str() {
+                    "json" => print!("{}", audit::export_json(&read.events)),
+                    "csv" => print!("{}", audit::export_csv(&read.events)),
+                    "text" => print_audit_events(&read),
+                    other => {
+                        eprintln!("未対応の出力形式です: {} (json|csv|text)", other);
+                        process::exit(2);
+                    }
+                },
                 Err(err) => {
                     eprintln!("監査ログの読み込みに失敗しました: {}", err);
                     process::exit(1);
