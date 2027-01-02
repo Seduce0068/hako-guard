@@ -1,3 +1,5 @@
+//! 監査イベントの JSONL 追記・読取・世代ローテーション。
+
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -6,12 +8,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::escape_hatch;
 
+/// `DEFAULT_MAX_BYTES` 定数。
 pub const DEFAULT_MAX_BYTES: u64 = 1024 * 1024;
+/// `DEFAULT_MAX_GENERATIONS` 定数。
 pub const DEFAULT_MAX_GENERATIONS: usize = 3;
+/// `AUDIT_DIR_NAME` 定数。
 pub const AUDIT_DIR_NAME: &str = ".hako-audit";
+/// `AUDIT_FILE_NAME` 定数。
 pub const AUDIT_FILE_NAME: &str = "audit.jsonl";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// `AuditEvent` 構造体。
 pub struct AuditEvent {
     pub ts_unix: u64,
     pub event_kind: String,
@@ -22,6 +29,7 @@ pub struct AuditEvent {
 }
 
 impl AuditEvent {
+    /// `new` を処理する。
     pub fn new(
         event_kind: impl Into<String>,
         action: impl Into<String>,
@@ -39,6 +47,7 @@ impl AuditEvent {
         }
     }
 
+    /// `with_timestamp` を処理する。
     pub fn with_timestamp(mut self, ts_unix: u64) -> Self {
         self.ts_unix = ts_unix;
         self
@@ -46,6 +55,7 @@ impl AuditEvent {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// `AuditRead` 構造体。
 pub struct AuditRead {
     pub events: Vec<AuditEvent>,
     pub skipped_lines: usize,
@@ -53,6 +63,7 @@ pub struct AuditRead {
 }
 
 #[derive(Debug, Clone)]
+/// `AuditLog` 構造体。
 pub struct AuditLog {
     workspace_root: PathBuf,
     path: PathBuf,
@@ -61,6 +72,7 @@ pub struct AuditLog {
 }
 
 impl AuditLog {
+    /// `new` を処理する。
     pub fn new(workspace_root: impl Into<PathBuf>) -> Self {
         Self::with_path(
             workspace_root,
@@ -68,10 +80,12 @@ impl AuditLog {
         )
     }
 
+    /// `default_for_workspace` を処理する。
     pub fn default_for_workspace(workspace_root: impl Into<PathBuf>) -> Self {
         Self::new(workspace_root)
     }
 
+    /// `with_path` を処理する。
     pub fn with_path(workspace_root: impl Into<PathBuf>, path: impl Into<PathBuf>) -> Self {
         let workspace_root = workspace_root.into();
         let raw_path = path.into();
@@ -88,44 +102,54 @@ impl AuditLog {
         }
     }
 
+    /// `with_limits` を処理する。
     pub fn with_limits(mut self, max_bytes: u64, max_generations: usize) -> Self {
         self.max_bytes = max_bytes.max(1);
         self.max_generations = max_generations;
         self
     }
 
+    /// `with_rotation_limits` を処理する。
     pub fn with_rotation_limits(self, max_bytes: u64, max_generations: usize) -> Self {
         self.with_limits(max_bytes, max_generations)
     }
 
+    /// `set_max_bytes` を処理する。
     pub fn set_max_bytes(&mut self, max_bytes: u64) {
         self.max_bytes = max_bytes.max(1);
     }
 
+    /// `set_max_generations` を処理する。
     pub fn set_max_generations(&mut self, max_generations: usize) {
         self.max_generations = max_generations;
     }
 
+    /// `path` を処理する。
     pub fn path(&self) -> &Path {
         &self.path
     }
 
+    /// `log_path` を処理する。
     pub fn log_path(&self) -> &Path {
         &self.path
     }
 
+    /// `workspace_root` を処理する。
     pub fn workspace_root(&self) -> &Path {
         &self.workspace_root
     }
 
+    /// `max_bytes` を処理する。
     pub fn max_bytes(&self) -> u64 {
         self.max_bytes
     }
 
+    /// `max_generations` を処理する。
     pub fn max_generations(&self) -> usize {
         self.max_generations
     }
 
+    /// `append` を処理する。
     pub fn append(&self, event: &AuditEvent) -> io::Result<()> {
         let resolved = self.validate_log_location()?;
         if let Some(parent) = resolved.parent() {
@@ -156,6 +180,7 @@ impl AuditLog {
         Ok(())
     }
 
+    /// `record` を処理する。
     pub fn record(
         &self,
         event_kind: &str,
@@ -169,23 +194,28 @@ impl AuditLog {
         ))
     }
 
+    /// `append_event` を処理する。
     pub fn append_event(&self, event: &AuditEvent) -> io::Result<()> {
         self.append(event)
     }
 
+    /// `write_event` を処理する。
     pub fn write_event(&self, event: &AuditEvent) -> io::Result<()> {
         self.append(event)
     }
 
+    /// `record_event` を処理する。
     pub fn record_event(&self, event: &AuditEvent) -> io::Result<()> {
         self.append(event)
     }
 
+    /// `read_recent_events` を処理する。
     pub fn read_recent_events(&self, limit: usize) -> io::Result<Vec<AuditEvent>> {
         self.read_recent_events_with_stats(limit)
             .map(|read| read.events)
     }
 
+    /// `read_recent_events_with_stats` を処理する。
     pub fn read_recent_events_with_stats(&self, limit: usize) -> io::Result<AuditRead> {
         read_recent_events_with_rotations(&self.path, self.max_generations, limit)
     }
@@ -272,14 +302,17 @@ impl AuditLog {
     }
 }
 
+/// `append_event` を処理する。
 pub fn append_event(log: &AuditLog, event: &AuditEvent) -> io::Result<()> {
     log.append(event)
 }
 
+/// `read_recent_events` を処理する。
 pub fn read_recent_events(path: &Path, limit: usize) -> io::Result<Vec<AuditEvent>> {
     read_recent_events_with_stats(path, limit).map(|read| read.events)
 }
 
+/// `read_recent_events_with_stats` を処理する。
 pub fn read_recent_events_with_stats(path: &Path, limit: usize) -> io::Result<AuditRead> {
     let (mut events, skipped_lines, valid_lines) = read_single_file(path)?;
     if events.len() > limit {
@@ -292,6 +325,7 @@ pub fn read_recent_events_with_stats(path: &Path, limit: usize) -> io::Result<Au
     })
 }
 
+/// `read_recent_events_with_rotations` を処理する。
 pub fn read_recent_events_with_rotations(
     path: &Path,
     max_generations: usize,

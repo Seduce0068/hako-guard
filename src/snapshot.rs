@@ -1,3 +1,5 @@
+//! 作業フォルダのスナップショット作成・一覧・差分・復元。
+
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
@@ -9,6 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const SNAPSHOT_DIR_NAME: &str = ".hako-snapshots";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// `SnapshotRecord` 構造体。
 pub struct SnapshotRecord {
     pub id: String,
     pub path: PathBuf,
@@ -16,6 +19,7 @@ pub struct SnapshotRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// `SnapshotDiff` 構造体。
 pub struct SnapshotDiff {
     pub added: Vec<PathBuf>,
     pub modified: Vec<PathBuf>,
@@ -23,10 +27,12 @@ pub struct SnapshotDiff {
 }
 
 impl SnapshotDiff {
+    /// `is_empty` を処理する。
     pub fn is_empty(&self) -> bool {
         self.added.is_empty() && self.modified.is_empty() && self.deleted.is_empty()
     }
 
+    /// `changed` を処理する。
     pub fn changed(&self) -> &[PathBuf] {
         &self.modified
     }

@@ -1,18 +1,24 @@
+//! タスクのウォッチドッグ監視と復旧選択の状態機械。
+
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::guard;
 
+/// `DEFAULT_TIMEOUT_SECS` 定数。
 pub const DEFAULT_TIMEOUT_SECS: u64 = 60;
+/// `REDACTED` 定数。
 pub const REDACTED: &str = "[REDACTED]";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// `WatchdogState` 列挙型。
 pub enum WatchdogState {
     Active,
     AutoPaused,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// `TaskWatchdog` 構造体。
 pub struct TaskWatchdog {
     last_heartbeat_secs: u64,
     timeout_secs: u64,
@@ -20,6 +26,7 @@ pub struct TaskWatchdog {
 }
 
 impl TaskWatchdog {
+    /// `new` を処理する。
     pub fn new(timeout_secs: u64) -> Self {
         let now = current_unix_secs();
         Self {
@@ -29,6 +36,7 @@ impl TaskWatchdog {
         }
     }
 
+    /// `with_last_heartbeat` を処理する。
     pub fn with_last_heartbeat(last_heartbeat_secs: u64, timeout_secs: u64) -> Self {
         Self {
             last_heartbeat_secs,
@@ -37,35 +45,43 @@ impl TaskWatchdog {
         }
     }
 
+    /// `from_timestamps` を処理する。
     pub fn from_timestamps(last_heartbeat_secs: u64, timeout_secs: u64) -> Self {
         Self::with_last_heartbeat(last_heartbeat_secs, timeout_secs)
     }
 
+    /// `last_heartbeat_secs` を処理する。
     pub fn last_heartbeat_secs(&self) -> u64 {
         self.last_heartbeat_secs
     }
 
+    /// `timeout_secs` を処理する。
     pub fn timeout_secs(&self) -> u64 {
         self.timeout_secs
     }
 
+    /// `state` を処理する。
     pub fn state(&self) -> WatchdogState {
         self.state
     }
 
+    /// `is_auto_paused` を処理する。
     pub fn is_auto_paused(&self) -> bool {
         self.state == WatchdogState::AutoPaused
     }
 
+    /// `heartbeat` を処理する。
     pub fn heartbeat(&mut self, now_secs: u64) {
         self.last_heartbeat_secs = now_secs;
         self.state = WatchdogState::Active;
     }
 
+    /// `heartbeat_at` を処理する。
     pub fn heartbeat_at(&mut self, now_secs: u64) {
         self.heartbeat(now_secs);
     }
 
+    /// `heartbeat_now` を処理する。
     pub fn heartbeat_now(&mut self) {
         self.heartbeat(current_unix_secs());
     }
@@ -79,14 +95,17 @@ impl TaskWatchdog {
         self.state
     }
 
+    /// `check_at` を処理する。
     pub fn check_at(&mut self, now_secs: u64) -> WatchdogState {
         self.check(now_secs)
     }
 
+    /// `check_now` を処理する。
     pub fn check_now(&mut self) -> WatchdogState {
         self.check(current_unix_secs())
     }
 
+    /// `resume` を処理する。
     pub fn resume(&mut self, now_secs: u64) {
         self.heartbeat(now_secs);
     }
@@ -99,6 +118,7 @@ impl Default for TaskWatchdog {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// `RecoveryChoice` 列挙型。
 pub enum RecoveryChoice {
     Retry,
     ChangeInstruction,
@@ -106,6 +126,7 @@ pub enum RecoveryChoice {
 }
 
 impl RecoveryChoice {
+    /// `label` を処理する。
     pub fn label(self) -> &'static str {
         match self {
             RecoveryChoice::Retry => "やり直す",
@@ -114,14 +135,17 @@ impl RecoveryChoice {
         }
     }
 
+    /// `requires_restore` を処理する。
     pub fn requires_restore(self) -> bool {
         self == RecoveryChoice::RestoreAndExit
     }
 
+    /// `requires_new_instruction` を処理する。
     pub fn requires_new_instruction(self) -> bool {
         self == RecoveryChoice::ChangeInstruction
     }
 
+    /// `apply_to` を処理する。
     pub fn apply_to(self, state: RecoveryState) -> Result<RecoveryState, RecoveryError> {
         if state != RecoveryState::AutoPaused {
             return Err(RecoveryError::NotAutoPaused { current: state });
@@ -135,6 +159,7 @@ impl RecoveryChoice {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// `RecoveryState` 列挙型。
 pub enum RecoveryState {
     Active,
     AutoPaused,
@@ -144,16 +169,19 @@ pub enum RecoveryState {
 }
 
 impl RecoveryState {
+    /// `is_paused` を処理する。
     pub fn is_paused(self) -> bool {
         self == RecoveryState::AutoPaused
     }
 
+    /// `is_terminal` を処理する。
     pub fn is_terminal(self) -> bool {
         self == RecoveryState::RestoredAndExited
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// `RecoveryError` 列挙型。
 pub enum RecoveryError {
     NotAutoPaused { current: RecoveryState },
 }
@@ -173,29 +201,35 @@ impl fmt::Display for RecoveryError {
 impl std::error::Error for RecoveryError {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// `RecoveryHandler` 構造体。
 pub struct RecoveryHandler {
     state: RecoveryState,
 }
 
 impl RecoveryHandler {
+    /// `new` を処理する。
     pub fn new() -> Self {
         Self {
             state: RecoveryState::Active,
         }
     }
 
+    /// `from_state` を処理する。
     pub fn from_state(state: RecoveryState) -> Self {
         Self { state }
     }
 
+    /// `state` を処理する。
     pub fn state(&self) -> RecoveryState {
         self.state
     }
 
+    /// `mark_auto_paused` を処理する。
     pub fn mark_auto_paused(&mut self) {
         self.state = RecoveryState::AutoPaused;
     }
 
+    /// `apply` を処理する。
     pub fn apply(&mut self, choice: RecoveryChoice) -> Result<RecoveryState, RecoveryError> {
         let next = choice.apply_to(self.state)?;
         self.state = next;
@@ -209,6 +243,7 @@ impl Default for RecoveryHandler {
     }
 }
 
+/// `handle_recovery_choice` を処理する。
 pub fn handle_recovery_choice(
     choice: RecoveryChoice,
     state: RecoveryState,

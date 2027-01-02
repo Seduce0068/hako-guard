@@ -1,3 +1,5 @@
+//! ガード・予算・監査・スナップショットを統合した実行オーケストレーション。
+
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -13,9 +15,13 @@ use crate::escape_hatch::redact_diagnostic_log;
 use crate::guard::detect_secret;
 use crate::snapshot;
 
+/// `DEFAULT_TIMEOUT_SECS` 定数。
 pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
+/// `DEFAULT_MAX_OUTPUT_BYTES` 定数。
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 256 * 1024;
+/// `DEFAULT_MAX_CHANGED_FILE_BYTES` 定数。
 pub const DEFAULT_MAX_CHANGED_FILE_BYTES: u64 = 1024 * 1024;
+/// `ESTOP_MARKER_FILE` 定数。
 pub const ESTOP_MARKER_FILE: &str = ".hako-estop";
 
 /// 既存仕様名との整合のための別名。
@@ -28,26 +34,32 @@ pub struct SnapshotStore {
 }
 
 impl SnapshotStore {
+    /// `new` を処理する。
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self { root: root.into() }
     }
 
+    /// `from_workspace` を処理する。
     pub fn from_workspace(workspace: &Path) -> Self {
         Self::new(workspace.join(".hako-snapshots"))
     }
 
+    /// `root` を処理する。
     pub fn root(&self) -> &Path {
         &self.root
     }
 
+    /// `create` を処理する。
     pub fn create(&self, workspace: &Path) -> io::Result<snapshot::SnapshotRecord> {
         snapshot::create_snapshot(workspace, &self.root)
     }
 
+    /// `restore` を処理する。
     pub fn restore(&self, snapshot_dir: &Path, workspace: &Path) -> io::Result<usize> {
         snapshot::restore_snapshot(snapshot_dir, workspace)
     }
 
+    /// `diff` を処理する。
     pub fn diff(
         &self,
         snapshot_dir: &Path,
@@ -58,6 +70,7 @@ impl SnapshotStore {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// `RunRequest` 構造体。
 pub struct RunRequest {
     pub command: Vec<String>,
     pub workspace: Option<PathBuf>,
@@ -69,6 +82,7 @@ pub struct RunRequest {
 }
 
 impl RunRequest {
+    /// `new` を処理する。
     pub fn new(command: Vec<String>) -> Self {
         Self {
             command,
@@ -81,21 +95,25 @@ impl RunRequest {
         }
     }
 
+    /// `with_workspace` を処理する。
     pub fn with_workspace(mut self, workspace: impl Into<PathBuf>) -> Self {
         self.workspace = Some(workspace.into());
         self
     }
 
+    /// `with_timeout` を処理する。
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
     }
 
+    /// `with_auto_rollback` を処理する。
     pub fn with_auto_rollback(mut self, auto_rollback: bool) -> Self {
         self.auto_rollback = auto_rollback;
         self
     }
 
+    /// `with_estimated_yen` を処理する。
     pub fn with_estimated_yen(mut self, estimated_yen: u32) -> Self {
         self.estimated_yen = estimated_yen;
         self
@@ -103,6 +121,7 @@ impl RunRequest {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// `RunOutcome` 列挙型。
 pub enum RunOutcome {
     Completed,
     Denied,
@@ -111,6 +130,7 @@ pub enum RunOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// `RunReport` 構造体。
 pub struct RunReport {
     pub outcome: RunOutcome,
     pub exit_code: Option<i32>,
@@ -146,12 +166,14 @@ impl RunReport {
         }
     }
 
+    /// `is_success` を処理する。
     pub fn is_success(&self) -> bool {
         self.outcome == RunOutcome::Completed && self.exit_code == Some(0) && self.inspection_passed
     }
 }
 
 #[derive(Debug)]
+/// `RunError` 列挙型。
 pub enum RunError {
     Io(io::Error),
     Invalid(String),
@@ -174,10 +196,12 @@ impl From<io::Error> for RunError {
     }
 }
 
+/// `estop_marker_path` を処理する。
 pub fn estop_marker_path(workspace: &Path) -> PathBuf {
     workspace.join(ESTOP_MARKER_FILE)
 }
 
+/// `is_estop_active` を処理する。
 pub fn is_estop_active(workspace: Option<&Path>) -> bool {
     let marker = match workspace {
         Some(ws) => estop_marker_path(ws),
@@ -186,6 +210,7 @@ pub fn is_estop_active(workspace: Option<&Path>) -> bool {
     marker.exists()
 }
 
+/// `run_governed` を処理する。
 pub fn run_governed(request: &RunRequest, budget: &mut BudgetGuard) -> Result<RunReport, RunError> {
     run_governed_with_estop(
         request,
@@ -194,6 +219,7 @@ pub fn run_governed(request: &RunRequest, budget: &mut BudgetGuard) -> Result<Ru
     )
 }
 
+/// `run_governed_with_estop` を処理する。
 pub fn run_governed_with_estop(
     request: &RunRequest,
     budget: &mut BudgetGuard,
