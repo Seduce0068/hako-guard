@@ -148,6 +148,8 @@ fn cmd_run(args: &[String]) -> Result<(), i32> {
     let mut timeout_secs: u64 = runner::DEFAULT_TIMEOUT_SECS;
     let mut auto_rollback = false;
     let mut command: Vec<String> = Vec::new();
+    let mut max_output_bytes: usize = runner::DEFAULT_MAX_OUTPUT_BYTES;
+    let mut allow_env: Vec<String> = Vec::new();
 
     let mut i = 0;
     while i < args.len() {
@@ -167,6 +169,17 @@ fn cmd_run(args: &[String]) -> Result<(), i32> {
                 auto_rollback = true;
                 i += 1;
             }
+            "--allow-env" if i + 1 < args.len() => {
+                allow_env.push(args[i + 1].clone());
+                i += 2;
+            }
+            "--max-output-bytes" if i + 1 < args.len() => {
+                max_output_bytes = args[i + 1].parse::<usize>().map_err(|_| {
+                    eprintln!("--max-output-bytes にはバイト数（整数）を指定してください。");
+                    2
+                })?;
+                i += 2;
+            }
             "--" => {
                 command = args[i + 1..].to_vec();
                 break;
@@ -182,6 +195,18 @@ fn cmd_run(args: &[String]) -> Result<(), i32> {
             other if other.starts_with("--workspace=") => {
                 let value = other.trim_start_matches("--workspace=");
                 workspace = Some(PathBuf::from(value));
+                i += 1;
+            }
+            other if other.starts_with("--allow-env=") => {
+                allow_env.push(other.trim_start_matches("--allow-env=").to_string());
+                i += 1;
+            }
+            other if other.starts_with("--max-output-bytes=") => {
+                let value = other.trim_start_matches("--max-output-bytes=");
+                max_output_bytes = value.parse::<usize>().map_err(|_| {
+                    eprintln!("--max-output-bytes にはバイト数（整数）を指定してください。");
+                    2
+                })?;
                 i += 1;
             }
             other => {
@@ -210,7 +235,9 @@ fn cmd_run(args: &[String]) -> Result<(), i32> {
 
     let mut request = RunRequest::new(command)
         .with_timeout(Duration::from_secs(timeout_secs))
-        .with_auto_rollback(auto_rollback);
+        .with_auto_rollback(auto_rollback)
+        .with_max_output_bytes(max_output_bytes)
+        .with_allow_env(allow_env);
     if let Some(ws) = workspace.as_ref() {
         request = request.with_workspace(ws.clone());
     }
@@ -281,6 +308,18 @@ fn print_run_report(report: &runner::RunReport) {
             "不合格"
         }
     );
+    if report.stdout_truncated || report.stderr_truncated {
+        println!(
+            "出力切り詰め: stdout={} stderr={}",
+            report.stdout_truncated, report.stderr_truncated
+        );
+    }
+    if !report.allowed_env_keys.is_empty() {
+        println!("許可envキー: {}", report.allowed_env_keys.join(", "));
+    }
+    if !report.blocked_env_keys.is_empty() {
+        println!("遮断envキー: {}", report.blocked_env_keys.join(", "));
+    }
 
     if !report.stdout.is_empty() {
         println!("--- stdout ---");
@@ -307,7 +346,7 @@ fn print_usage() {
     println!("  hako-guard snapshots <WORKSPACE_DIR>");
     println!("  hako-guard diff <SNAPSHOT_DIR> <WORKSPACE_DIR>");
     println!("  hako-guard log [--limit N] [--file <AUDIT_JSONL>]");
-    println!("  hako-guard run [--workspace <DIR>] [--timeout <SECS>] [--auto-rollback] -- <CMD> [ARGS...]");
+    println!("  hako-guard run [--workspace <DIR>] [--timeout <SECS>] [--auto-rollback] [--max-output-bytes <N>] [--allow-env <KEY>]... -- <CMD> [ARGS...]");
 }
 
 fn print_audit_events(read: &audit::AuditRead) {
