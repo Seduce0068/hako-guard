@@ -1595,6 +1595,7 @@ fn cmd_budget_status(args: &[String]) -> Result<(), i32> {
             .unwrap_or_else(|| PathBuf::from(".hako-budget.state"))
     });
     let guard = budget::BudgetGuard::load_or_new(&budget_path, 20, 500);
+    let corrupted = guard.is_corrupted();
     let summary = guard.summary_with_thresholds(budget::BudgetThresholds {
         warn_pct,
         critical_pct,
@@ -1657,6 +1658,12 @@ fn cmd_budget_status(args: &[String]) -> Result<(), i32> {
         }
     }
 
+    if corrupted {
+        eprintln!(
+            "警告: 予算状態ファイルが破損しているため、実行はフェイルクローズで拒否されます。"
+        );
+        return Err(3);
+    }
     if summary.level == budget::BudgetAlertLevel::Exceeded {
         return Err(3);
     }
