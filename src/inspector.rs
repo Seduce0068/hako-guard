@@ -685,6 +685,215 @@ fn yes_no(value: bool) -> &'static str {
     }
 }
 
+/// 変更件数サマリー（読み取り専用レポート用）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ChangeSummary {
+    /// 追加（before が空で after がある）とみなした件数。
+    pub added: usize,
+    /// 変更（before/after ともに非空）とみなした件数。
+    pub modified: usize,
+    /// 削除（after が空で before がある）とみなした件数。
+    pub deleted: usize,
+    /// 総件数。
+    pub total: usize,
+}
+
+impl ChangeSummary {
+    /// 変更一覧から件数を集計する（副作用なし）。
+    pub fn from_changes(changes: &[FileChange]) -> Self {
+        let mut summary = Self::default();
+        for change in changes {
+            summary.total += 1;
+            let before_empty = change.before.is_empty();
+            let after_empty = change.after.is_empty();
+            match (before_empty, after_empty) {
+                (true, false) => summary.added += 1,
+                (false, true) => summary.deleted += 1,
+                _ => summary.modified += 1,
+            }
+        }
+        summary
+    }
+}
+
+/// 予算/監査整合の要約（呼び出し側が収集した状態を渡す）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BudgetAuditSummary {
+    /// 予算状態の要約（例: ok/warn/block/unknown）。
+    pub budget_state: String,
+    /// 監査状態の要約（例: ok/issue/unknown）。
+    pub audit_state: String,
+    /// 予算と監査の整合が取れているとみなせるか。
+    pub consistent: bool,
+    /// 補足メモ（機密は出力時にマスクされる）。
+    pub notes: Vec<String>,
+}
+
+impl BudgetAuditSummary {
+    /// 不明（未評価）状態を作る。
+    pub fn unknown() -> Self {
+        Self {
+            budget_state: "unknown".to_string(),
+            audit_state: "unknown".to_string(),
+            consistent: false,
+            notes: vec!["予算/監査の状態は未指定です。".to_string()],
+        }
+    }
+}
+
+impl Default for BudgetAuditSummary {
+    fn default() -> Self {
+        Self::unknown()
+    }
+}
+
+/// 読み取り専用の差分レポート（安定した text/JSON 出力向け）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InspectorDiffReport {
+    /// 検査の最終判定。
+    pub verdict: InspectionVerdict,
+    /// 壊れていないか。
+    pub not_broken: bool,
+    /// 指示と一致しているか。
+    pub matches_instruction: bool,
+    /// 秘密情報がないか。
+    pub no_secrets: bool,
+    /// 変更件数サマリー。
+    pub changes: ChangeSummary,
+    /// 機密パターン検出有無（`!no_secrets`）。
+    pub secret_detected: bool,
+    /// 予算/監査整合の要約。
+    pub budget_audit: BudgetAuditSummary,
+    /// 判定理由（機密は出力時にマスク）。
+    pub reasons: Vec<String>,
+}
+
+impl InspectorDiffReport {
+    /// `ExecutionArtifact` から読み取り専用レポートを生成する（副作用なし）。
+    pub fn from_artifact(artifact: &ExecutionArtifact, budget_audit: BudgetAuditSummary) -> Self {
+        let inspection = inspect_artifact(artifact);
+        let changes = ChangeSummary::from_changes(&artifact.changed_files);
+        let secret_detected = !inspection.no_secrets;
+        Self {
+            verdict: inspection.verdict,
+            not_broken: inspection.not_broken,
+            matches_instruction: inspection.matches_instruction,
+            no_secrets: inspection.no_secrets,
+            changes,
+            secret_detected,
+            budget_audit,
+            reasons: inspection.reasons,
+        }
+    }
+
+    /// 安定したプレーンテキスト形式で出力する（機密はマスク）。
+    pub fn to_text(&self) -> String {
+        let mut lines = Vec::new();
+        lines.push(format!(
+            "verdict: {}",
+            if self.verdict == InspectionVerdict::Approved {
+                "approved"
+            } else {
+                "rejected"
+            }
+        ));
+        lines.push(format!("not_broken: {}", self.not_broken));
+        lines.push(format!("matches_instruction: {}", self.matches_instruction));
+        lines.push(format!("no_secrets: {}", self.no_secrets));
+        lines.push(format!(
+            "changes: total={} added={} modified={} deleted={}",
+            self.changes.total, self.changes.added, self.changes.modified, self.changes.deleted
+        ));
+        lines.push(format!("secret_detected: {}", self.secret_detected));
+        lines.push(format!(
+            "budget_audit: budget_state={} audit_state={} consistent={}",
+            mask_text(&self.budget_audit.budget_state),
+            mask_text(&self.budget_audit.audit_state),
+            self.budget_audit.consistent
+        ));
+        if self.budget_audit.notes.is_empty() {
+            lines.push("budget_audit_notes: (none)".to_string());
+        } else {
+            for note in &self.budget_audit.notes {
+                lines.push(format!("budget_audit_note: {}", mask_text(note)));
+            }
+        }
+        if self.reasons.is_empty() {
+            lines.push("reasons: (none)".to_string());
+        } else {
+            for reason in &self.reasons {
+                lines.push(format!("reason: {}", mask_text(reason)));
+            }
+        }
+        lines.join("\n")
+    }
+
+    /// 安定したJSON形式で出力する（機密はマスク、副作用なし）。
+    pub fn to_json(&self) -> String {
+        let mut notes = String::from("[");
+        for (i, note) in self.budget_audit.notes.iter().enumerate() {
+            if i > 0 {
+                notes.push(',');
+            }
+            notes.push_str(&json_string(&mask_text(note)));
+        }
+        notes.push(']');
+
+        let mut reasons = String::from("[");
+        for (i, reason) in self.reasons.iter().enumerate() {
+            if i > 0 {
+                reasons.push(',');
+            }
+            reasons.push_str(&json_string(&mask_text(reason)));
+        }
+        reasons.push(']');
+
+        format!(
+            "{{\"verdict\":{},\"not_broken\":{},\"matches_instruction\":{},\"no_secrets\":{},\"changes\":{{\"total\":{},\"added\":{},\"modified\":{},\"deleted\":{}}},\"secret_detected\":{},\"budget_audit\":{{\"budget_state\":{},\"audit_state\":{},\"consistent\":{},\"notes\":{}}},\"reasons\":{}}}",
+            json_string(if self.verdict == InspectionVerdict::Approved {
+                "approved"
+            } else {
+                "rejected"
+            }),
+            self.not_broken,
+            self.matches_instruction,
+            self.no_secrets,
+            self.changes.total,
+            self.changes.added,
+            self.changes.modified,
+            self.changes.deleted,
+            self.secret_detected,
+            json_string(&mask_text(&self.budget_audit.budget_state)),
+            json_string(&mask_text(&self.budget_audit.audit_state)),
+            self.budget_audit.consistent,
+            notes,
+            reasons
+        )
+    }
+}
+
+fn mask_text(input: &str) -> String {
+    let redacted = crate::escape_hatch::redact_diagnostic_log(input);
+    redacted.replace('\r', "\\r").replace('\n', "\\n")
+}
+
+fn json_string(value: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -954,5 +1163,110 @@ mod tests {
                 assert!(summary.contains(label));
             }
         }
+    }
+
+    #[test]
+    fn diff_report_empty_state_is_stable_and_read_only() {
+        let temp = std::env::temp_dir().join(format!("hako-inspector-m24-{}", std::process::id()));
+        std::fs::create_dir_all(&temp).expect("temp dir");
+        let before: Vec<String> = std::fs::read_dir(&temp)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+
+        let artifact = ExecutionArtifact::new("   ", "executor-1", Vec::new());
+        let report = InspectorDiffReport::from_artifact(&artifact, BudgetAuditSummary::unknown());
+        assert_eq!(report.verdict, InspectionVerdict::Rejected);
+        assert_eq!(report.changes.total, 0);
+        assert_eq!(report.changes.added, 0);
+        assert_eq!(report.changes.modified, 0);
+        assert_eq!(report.changes.deleted, 0);
+        assert!(!report.secret_detected);
+        assert_eq!(report.budget_audit.budget_state, "unknown");
+        assert_eq!(report.budget_audit.audit_state, "unknown");
+        assert!(!report.budget_audit.consistent);
+
+        let text = report.to_text();
+        assert!(text.contains("verdict: rejected"));
+        assert!(text.contains("changes: total=0 added=0 modified=0 deleted=0"));
+        assert!(text.contains("secret_detected: false"));
+        assert!(text
+            .contains("budget_audit: budget_state=unknown audit_state=unknown consistent=false"));
+        assert!(text.contains("budget_audit_note: 予算/監査の状態は未指定です。"));
+
+        let json = report.to_json();
+        assert!(json.contains("\"verdict\":\"rejected\""));
+        assert!(json.contains("\"changes\":{\"total\":0,\"added\":0,\"modified\":0,\"deleted\":0}"));
+        assert!(json.contains("\"secret_detected\":false"));
+        assert!(json.contains("\"budget_audit\":{\"budget_state\":\"unknown\",\"audit_state\":\"unknown\",\"consistent\":false"));
+
+        let after: Vec<String> = std::fs::read_dir(&temp)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(before, after, "diff report must not create files");
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn diff_report_counts_changes_and_budget_audit_summary() {
+        let artifact = ExecutionArtifact::new(
+            "note.txt を更新",
+            "executor-1",
+            vec![
+                FileChange::new("added.txt", "", "new"),
+                FileChange::new("mod.txt", "old", "new"),
+                FileChange::new("gone.txt", "old", ""),
+                FileChange::new("same.txt", "", ""),
+            ],
+        );
+        let budget_audit = BudgetAuditSummary {
+            budget_state: "ok".to_string(),
+            audit_state: "ok".to_string(),
+            consistent: true,
+            notes: vec!["予算と監査は整合".to_string()],
+        };
+        let report = InspectorDiffReport::from_artifact(&artifact, budget_audit);
+        assert_eq!(report.changes.total, 4);
+        assert_eq!(report.changes.added, 1);
+        assert_eq!(report.changes.modified, 2); // "same.txt" counts as modified (both empty) - stable classification
+        assert_eq!(report.changes.deleted, 1);
+        assert!(!report.secret_detected);
+        let text = report.to_text();
+        assert!(text.contains("changes: total=4 added=1 modified=2 deleted=1"));
+        assert!(text.contains("budget_audit: budget_state=ok audit_state=ok consistent=true"));
+        assert!(text.contains("budget_audit_note: 予算と監査は整合"));
+        let json = report.to_json();
+        assert!(json.contains("\"total\":4,\"added\":1,\"modified\":2,\"deleted\":1"));
+        assert!(json.contains("\"consistent\":true"));
+    }
+
+    #[test]
+    fn diff_report_masks_secrets_in_output() {
+        let secret = format!("ghp_{}", "1234567890abcdef1234567890abcdef");
+        let artifact = ExecutionArtifact::new(
+            "note.txt を更新",
+            "executor-1",
+            vec![FileChange::new("note.txt", "", format!("token={secret}"))],
+        );
+        let budget_audit = BudgetAuditSummary {
+            budget_state: format!("warn:{secret}"),
+            audit_state: "issue".to_string(),
+            consistent: false,
+            notes: vec![format!("audit leaked {secret}")],
+        };
+        let report = InspectorDiffReport::from_artifact(&artifact, budget_audit);
+        assert!(report.secret_detected);
+        assert!(!report.no_secrets);
+
+        let text = report.to_text();
+        assert!(!text.contains(&secret), "text leaked secret: {text}");
+        assert!(text.contains("secret_detected: true"));
+        assert!(text.contains("[REDACTED]"));
+
+        let json = report.to_json();
+        assert!(!json.contains(&secret), "json leaked secret: {json}");
+        assert!(json.contains("\"secret_detected\":true"));
+        assert!(json.contains("[REDACTED]"));
     }
 }
