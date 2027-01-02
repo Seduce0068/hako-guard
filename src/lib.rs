@@ -17,6 +17,8 @@ pub mod audit;
 pub mod budget;
 /// 設定ファイルの読込・保存・初期化・診断。
 pub mod config;
+/// 環境セルフチェック（権限・symlink・状態ディレクトリ整合）。
+pub mod doctor;
 /// ウォッチドッグと復旧フローの状態機械。
 pub mod escape_hatch;
 /// Fail-Closed ポリシー評価と作業フォルダ境界チェック。

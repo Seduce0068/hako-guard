@@ -846,6 +846,7 @@ fn cmd_init(args: &[String]) -> Result<(), i32> {
 
 fn cmd_doctor(args: &[String]) -> Result<(), i32> {
     let mut dir = PathBuf::from(".");
+    let mut json = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -857,6 +858,10 @@ fn cmd_doctor(args: &[String]) -> Result<(), i32> {
                 dir = PathBuf::from(other.trim_start_matches("--dir="));
                 i += 1;
             }
+            "--json" => {
+                json = true;
+                i += 1;
+            }
             other => {
                 eprintln!("不明な引数です: {}", other);
                 return Err(2);
@@ -864,8 +869,12 @@ fn cmd_doctor(args: &[String]) -> Result<(), i32> {
         }
     }
 
-    let report = config::doctor(&dir);
-    print!("{}", config::render_doctor_report(&report));
+    let report = hako_guard::doctor::diagnose_workspace(&dir);
+    if json {
+        print!("{}", hako_guard::doctor::render_json_report(&report));
+    } else {
+        print!("{}", hako_guard::doctor::render_text_report(&report));
+    }
     if report.has_error() {
         Err(1)
     } else {
@@ -1521,7 +1530,7 @@ fn print_usage() {
     println!("  hako-guard check [--workspace <DIR>] [--preset readonly|workspace|external] (--path <PATH> | --cmd <COMMAND> | --text <TEXT>) [--json]");
     println!("  hako-guard support-bundle [--workspace <DIR>] [--out <FILE>]  # 診断情報を秘密マスクして出力");
     println!("  hako-guard init [--dir <PATH>] [--force]");
-    println!("  hako-guard doctor [--dir <PATH>]");
+    println!("  hako-guard doctor [--dir <PATH>] [--json]");
     println!();
     println!("ヒント:");
     println!("  - まず `status` で状態を確認し、問題があれば `undo` で直前の状態に戻せます。");
