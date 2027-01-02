@@ -268,6 +268,11 @@ fn main() {
                 process::exit(code);
             }
         }
+        "budget" => {
+            if let Err(code) = cmd_budget(&args[2..]) {
+                process::exit(code);
+            }
+        }
         "init" => {
             if let Err(code) = cmd_init(&args[2..]) {
                 process::exit(code);
@@ -1398,6 +1403,7 @@ fn print_usage() {
     );
     println!("  hako-guard log [--limit N] [--file <AUDIT_JSONL>]");
     println!("  hako-guard run [--workspace <DIR>] [--timeout <SECS>] [--auto-rollback] [--max-output-bytes <N>] [--allow-env <KEY>]... -- <CMD> [ARGS...]");
+    println!("  hako-guard budget status [--workspace <DIR>] [--file <STATE>] [--warn-pct N] [--critical-pct N] [--json]");
     println!("  hako-guard check [--workspace <DIR>] [--preset readonly|workspace|external] (--path <PATH> | --cmd <COMMAND> | --text <TEXT>) [--json]");
     println!("  hako-guard support-bundle [--workspace <DIR>] [--out <FILE>]  # 診断情報を秘密マスクして出力");
     println!("  hako-guard init [--dir <PATH>] [--force]");
@@ -1407,6 +1413,140 @@ fn print_usage() {
     println!("  - まず `status` で状態を確認し、問題があれば `undo` で直前の状態に戻せます。");
     println!("  - ブラウザUI: `serve --workspace ./demo-box --port 18420`");
     println!("  - 表示言語: 既定は日本語（--lang ja / HAKO_GUARD_LANG=ja）");
+}
+
+fn cmd_budget(args: &[String]) -> Result<(), i32> {
+    if args.is_empty() {
+        eprintln!("使い方: hako-guard budget status [--workspace <DIR>] [--file <STATE>] [--warn-pct N] [--critical-pct N] [--json]");
+        return Err(2);
+    }
+    match args[0].as_str() {
+        "status" => cmd_budget_status(&args[1..]),
+        other => {
+            eprintln!("不明な budget サブコマンドです: {}", other);
+            Err(2)
+        }
+    }
+}
+
+fn cmd_budget_status(args: &[String]) -> Result<(), i32> {
+    let mut workspace: Option<PathBuf> = None;
+    let mut file: Option<PathBuf> = None;
+    let mut json = false;
+    let mut warn_pct: u32 = 80;
+    let mut critical_pct: u32 = 95;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--workspace" if i + 1 < args.len() => {
+                workspace = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--file" if i + 1 < args.len() => {
+                file = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            "--warn-pct" if i + 1 < args.len() => {
+                warn_pct = args[i + 1].parse::<u32>().map_err(|_| {
+                    eprintln!("--warn-pct には 0-100 の整数を指定してください。");
+                    2
+                })?;
+                i += 2;
+            }
+            "--critical-pct" if i + 1 < args.len() => {
+                critical_pct = args[i + 1].parse::<u32>().map_err(|_| {
+                    eprintln!("--critical-pct には 0-100 の整数を指定してください。");
+                    2
+                })?;
+                i += 2;
+            }
+            other => {
+                eprintln!("不明な引数です: {}", other);
+                return Err(2);
+            }
+        }
+    }
+    if warn_pct > 100 || critical_pct > 100 {
+        eprintln!("--warn-pct/--critical-pct は 0-100 の範囲で指定してください。");
+        return Err(2);
+    }
+    let budget_path = file.unwrap_or_else(|| {
+        workspace
+            .as_ref()
+            .map(|ws| ws.join(".hako-budget.state"))
+            .unwrap_or_else(|| PathBuf::from(".hako-budget.state"))
+    });
+    let guard = budget::BudgetGuard::load_or_new(&budget_path, 20, 500);
+    let summary = guard.summary_with_thresholds(budget::BudgetThresholds {
+        warn_pct,
+        critical_pct,
+    });
+
+    if json {
+        println!("{{");
+        println!("  \"date_key\": \"{}\",", summary.date_key);
+        println!("  \"runs_used\": {},", summary.runs_used);
+        println!("  \"daily_run_limit\": {},", summary.daily_run_limit);
+        println!("  \"runs_remaining\": {},", summary.runs_remaining);
+        println!("  \"yen_used\": {},", summary.yen_used);
+        println!("  \"daily_yen_limit\": {},", summary.daily_yen_limit);
+        println!("  \"yen_remaining\": {},", summary.yen_remaining);
+        println!("  \"run_usage_pct\": {},", summary.run_usage_pct);
+        println!("  \"yen_usage_pct\": {},", summary.yen_usage_pct);
+        println!("  \"usage_pct\": {},", summary.usage_pct);
+        println!("  \"alert_level\": \"{}\",", summary.level.as_str());
+        println!("  \"warn_pct\": {},", summary.warn_pct);
+        println!("  \"critical_pct\": {},", summary.critical_pct);
+        println!(
+            "  \"estimated_runs_remaining\": {}",
+            summary.estimated_runs_remaining
+        );
+        println!("}}");
+    } else {
+        let level_ja = match summary.level {
+            budget::BudgetAlertLevel::Ok => "OK（安全圏）",
+            budget::BudgetAlertLevel::Warn => "警告（ソフト上限接近）",
+            budget::BudgetAlertLevel::Critical => "危険（ハードキャップ接近）",
+            budget::BudgetAlertLevel::Exceeded => "超過（ハードキャップ到達/超過）",
+        };
+        println!("予算サマリー ({})", summary.date_key);
+        println!("  状態: {} [{}]", level_ja, summary.level.as_str());
+        println!(
+            "  実行回数: {}/{} (残り {}, 使用率 {}%)",
+            summary.runs_used,
+            summary.daily_run_limit,
+            summary.runs_remaining,
+            summary.run_usage_pct
+        );
+        println!(
+            "  予算(円): {}/{} (残り {}, 使用率 {}%)",
+            summary.yen_used, summary.daily_yen_limit, summary.yen_remaining, summary.yen_usage_pct
+        );
+        println!(
+            "  使用率(最大): {}% (warn>={}%, critical>={}%)",
+            summary.usage_pct, summary.warn_pct, summary.critical_pct
+        );
+        let est = if summary.estimated_runs_remaining == u32::MAX {
+            "制限なし".to_string()
+        } else {
+            summary.estimated_runs_remaining.to_string()
+        };
+        println!("  推定残り実行可能回数: {}", est);
+        if summary.level == budget::BudgetAlertLevel::Exceeded {
+            println!("  警告: 予算のハードキャップに達しているため、追加実行はブロックされます。");
+        } else if summary.level == budget::BudgetAlertLevel::Critical {
+            println!("  警告: ハードキャップに接近しています。実行前に残量を確認してください。");
+        }
+    }
+
+    if summary.level == budget::BudgetAlertLevel::Exceeded {
+        return Err(3);
+    }
+    Ok(())
 }
 
 fn print_audit_events(read: &audit::AuditRead) {

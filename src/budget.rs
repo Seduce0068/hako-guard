@@ -29,6 +29,58 @@ pub enum BudgetStatus {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BudgetAlertLevel {
+    Ok,
+    Warn,
+    Critical,
+    Exceeded,
+}
+
+impl BudgetAlertLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BudgetAlertLevel::Ok => "ok",
+            BudgetAlertLevel::Warn => "warn",
+            BudgetAlertLevel::Critical => "critical",
+            BudgetAlertLevel::Exceeded => "exceeded",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BudgetThresholds {
+    pub warn_pct: u32,
+    pub critical_pct: u32,
+}
+
+impl Default for BudgetThresholds {
+    fn default() -> Self {
+        Self {
+            warn_pct: 80,
+            critical_pct: 95,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BudgetSummary {
+    pub date_key: String,
+    pub runs_used: u32,
+    pub daily_run_limit: u32,
+    pub runs_remaining: u32,
+    pub yen_used: u32,
+    pub daily_yen_limit: u32,
+    pub yen_remaining: u32,
+    pub run_usage_pct: u32,
+    pub yen_usage_pct: u32,
+    pub usage_pct: u32,
+    pub level: BudgetAlertLevel,
+    pub warn_pct: u32,
+    pub critical_pct: u32,
+    pub estimated_runs_remaining: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PersistedBudget {
     date_key: String,
@@ -188,6 +240,88 @@ impl BudgetGuard {
     /// `daily_yen_limit` を処理する。
     pub fn daily_yen_limit(&self) -> u32 {
         self.daily_yen_limit
+    }
+
+    pub fn usage_pct(used: u32, limit: u32) -> u32 {
+        if limit == 0 {
+            return if used == 0 { 0 } else { 100 };
+        }
+        let pct = (used as u64).saturating_mul(100) / (limit as u64);
+        if pct > 100 {
+            100
+        } else {
+            pct as u32
+        }
+    }
+
+    pub fn alert_level(&self) -> BudgetAlertLevel {
+        self.alert_level_with_thresholds(BudgetThresholds::default())
+    }
+
+    pub fn alert_level_with_thresholds(&self, thresholds: BudgetThresholds) -> BudgetAlertLevel {
+        let warn = thresholds.warn_pct.min(100);
+        let critical = thresholds.critical_pct.max(warn).min(100);
+        let run_pct = Self::usage_pct(self.runs_used, self.daily_run_limit);
+        let yen_pct = Self::usage_pct(self.yen_used, self.daily_yen_limit);
+        let pct = run_pct.max(yen_pct);
+        let exceeded =
+            self.runs_used >= self.daily_run_limit || self.yen_used >= self.daily_yen_limit;
+        if exceeded || pct >= 100 {
+            BudgetAlertLevel::Exceeded
+        } else if pct >= critical {
+            BudgetAlertLevel::Critical
+        } else if pct >= warn {
+            BudgetAlertLevel::Warn
+        } else {
+            BudgetAlertLevel::Ok
+        }
+    }
+
+    pub fn summary(&self) -> BudgetSummary {
+        self.summary_with_thresholds(BudgetThresholds::default())
+    }
+
+    pub fn summary_with_thresholds(&self, thresholds: BudgetThresholds) -> BudgetSummary {
+        let warn = thresholds.warn_pct.min(100);
+        let critical = thresholds.critical_pct.max(warn).min(100);
+        let runs_remaining = self.remaining_runs();
+        let yen_remaining = self.remaining_yen();
+        let run_usage_pct = Self::usage_pct(self.runs_used, self.daily_run_limit);
+        let yen_usage_pct = Self::usage_pct(self.yen_used, self.daily_yen_limit);
+        let usage_pct = run_usage_pct.max(yen_usage_pct);
+        let avg_yen = self.yen_used.checked_div(self.runs_used).unwrap_or(0);
+        let est_by_yen = if let Some(v) = yen_remaining.checked_div(avg_yen) {
+            v
+        } else if self.daily_yen_limit == 0 {
+            0
+        } else {
+            u32::MAX
+        };
+        let estimated_runs_remaining = if runs_remaining < est_by_yen {
+            runs_remaining
+        } else {
+            est_by_yen
+        };
+        let level = self.alert_level_with_thresholds(BudgetThresholds {
+            warn_pct: warn,
+            critical_pct: critical,
+        });
+        BudgetSummary {
+            date_key: self.date_key.clone(),
+            runs_used: self.runs_used,
+            daily_run_limit: self.daily_run_limit,
+            runs_remaining,
+            yen_used: self.yen_used,
+            daily_yen_limit: self.daily_yen_limit,
+            yen_remaining,
+            run_usage_pct,
+            yen_usage_pct,
+            usage_pct,
+            level,
+            warn_pct: warn,
+            critical_pct: critical,
+            estimated_runs_remaining,
+        }
     }
 }
 
@@ -465,6 +599,106 @@ mod tests {
         assert_eq!(loaded.yen_used(), 10);
         assert_eq!(loaded.daily_run_limit(), 2);
         assert_eq!(loaded.daily_yen_limit(), 100);
+    }
+
+    #[test]
+    fn alert_levels_cover_boundaries_and_zero_limits() {
+        // 0%
+        let b = BudgetGuard::with_date("2030-01-01", 10, 1000);
+        let s = b.summary();
+        assert_eq!(s.run_usage_pct, 0);
+        assert_eq!(s.yen_usage_pct, 0);
+        assert_eq!(s.usage_pct, 0);
+        assert_eq!(s.level, BudgetAlertLevel::Ok);
+        assert_eq!(s.estimated_runs_remaining, 10);
+
+        // 79% (just under 80%)
+        let mut b = BudgetGuard::with_date("2030-01-01", 100, 1000);
+        for _ in 0..79 {
+            b.record_success(0);
+        }
+        assert_eq!(b.summary().usage_pct, 79);
+        assert_eq!(b.summary().level, BudgetAlertLevel::Ok);
+
+        // 80% boundary
+        let mut b = BudgetGuard::with_date("2030-01-01", 100, 1000);
+        for _ in 0..80 {
+            b.record_success(0);
+        }
+        assert_eq!(b.summary().usage_pct, 80);
+        assert_eq!(b.summary().level, BudgetAlertLevel::Warn);
+
+        // 95% boundary
+        let mut b = BudgetGuard::with_date("2030-01-01", 100, 1000);
+        for _ in 0..95 {
+            b.record_success(0);
+        }
+        assert_eq!(b.summary().usage_pct, 95);
+        assert_eq!(b.summary().level, BudgetAlertLevel::Critical);
+
+        // 100% / exceeded
+        let mut b = BudgetGuard::with_date("2030-01-01", 100, 1000);
+        for _ in 0..100 {
+            b.record_success(0);
+        }
+        let s = b.summary();
+        assert_eq!(s.usage_pct, 100);
+        assert_eq!(s.level, BudgetAlertLevel::Exceeded);
+        assert_eq!(s.runs_remaining, 0);
+
+        // limit 0 => hard cap (0 >= 0 means exhausted; pct is 0/0 -> 0 by safe rule)
+        let b = BudgetGuard::with_date("2030-01-01", 0, 0);
+        let s = b.summary();
+        assert_eq!(s.level, BudgetAlertLevel::Exceeded);
+        assert_eq!(s.run_usage_pct, 0);
+        assert_eq!(s.estimated_runs_remaining, 0);
+
+        // overflow-safe: huge limits, small usage
+        let mut b = BudgetGuard::with_date("2030-01-01", u32::MAX, u32::MAX);
+        b.record_success(u32::MAX / 2);
+        let s = b.summary();
+        assert!(s.yen_usage_pct <= 100);
+        assert_eq!(s.level, BudgetAlertLevel::Ok);
+    }
+
+    #[test]
+    fn custom_thresholds_and_summary_persisted_load() {
+        let mut b = BudgetGuard::with_date("2030-01-01", 10, 100);
+        for _ in 0..5 {
+            b.record_success(10);
+        } // 50%
+        let t = BudgetThresholds {
+            warn_pct: 40,
+            critical_pct: 60,
+        };
+        let s = b.summary_with_thresholds(t);
+        assert_eq!(s.level, BudgetAlertLevel::Warn);
+        assert_eq!(s.warn_pct, 40);
+        assert_eq!(s.critical_pct, 60);
+
+        let t2 = BudgetThresholds {
+            warn_pct: 40,
+            critical_pct: 50,
+        };
+        let s2 = b.summary_with_thresholds(t2);
+        assert_eq!(s2.level, BudgetAlertLevel::Critical);
+
+        // persistence + load
+        let layout = TempBudgetLayout::new();
+        let path = layout.path("budget.state");
+        let mut budget = BudgetGuard::with_date("2030-01-02", 10, 100);
+        for _ in 0..8 {
+            budget.record_success(10);
+        }
+        budget.save(&path).unwrap();
+        let loaded = BudgetGuard::load_or_new_for_date(&path, 10, 100, "2030-01-02");
+        let s = loaded.summary();
+        assert_eq!(s.runs_used, 8);
+        assert_eq!(s.yen_used, 80);
+        assert_eq!(s.usage_pct, 80);
+        assert_eq!(s.level, BudgetAlertLevel::Warn);
+        assert_eq!(s.runs_remaining, 2);
+        assert_eq!(s.yen_remaining, 20);
     }
 
     #[test]
