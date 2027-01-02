@@ -232,6 +232,11 @@ fn encode_manifest(manifest: &SnapshotManifest) -> String {
     out
 }
 
+fn validate_manifest_entry_path(path: &str) -> Result<PathBuf, String> {
+    let pb = PathBuf::from(path);
+    normalize_relative_path(&pb).map_err(|e| format!("unsafe manifest path '{path}': {e}"))
+}
+
 fn parse_manifest(text: &str) -> Result<SnapshotManifest, String> {
     let mut lines = text.lines();
     let head = lines.next().ok_or("empty manifest")?;
@@ -239,6 +244,7 @@ fn parse_manifest(text: &str) -> Result<SnapshotManifest, String> {
         return Err("unsupported manifest format".to_string());
     }
     let mut entries = Vec::new();
+    let mut seen: BTreeMap<String, ()> = BTreeMap::new();
     for line in lines {
         if line.is_empty() {
             continue;
@@ -249,6 +255,13 @@ fn parse_manifest(text: &str) -> Result<SnapshotManifest, String> {
         let path_s = parts.next().ok_or("bad manifest line")?;
         let size: u64 = size_s.parse().map_err(|_| "bad size")?;
         let path = unescape_manifest_path(path_s)?;
+        let _ = validate_manifest_entry_path(&path)?;
+        if seen.insert(path.clone(), ()).is_some() {
+            return Err(format!("duplicate manifest path: {path}"));
+        }
+        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("bad sha256".to_string());
+        }
         entries.push(ManifestEntry {
             path,
             size,
@@ -261,7 +274,7 @@ fn parse_manifest(text: &str) -> Result<SnapshotManifest, String> {
     })
 }
 
-fn write_manifest_for_snapshot(snapshot_dir: &Path) -> io::Result<()> {
+fn build_manifest_from_snapshot(snapshot_dir: &Path) -> io::Result<SnapshotManifest> {
     let files = collect_files(snapshot_dir)?;
     let mut entries = Vec::new();
     for (rel, abs) in files {
@@ -272,6 +285,8 @@ fn write_manifest_for_snapshot(snapshot_dir: &Path) -> io::Result<()> {
         let bytes = fs::read(&abs)?;
         let sha = sha256_hex(&bytes);
         let path = rel.to_string_lossy().to_string();
+        let _ = validate_manifest_entry_path(&path)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         entries.push(ManifestEntry {
             path,
             size: bytes.len() as u64,
@@ -279,10 +294,21 @@ fn write_manifest_for_snapshot(snapshot_dir: &Path) -> io::Result<()> {
         });
     }
     entries.sort_by(|a, b| a.path.cmp(&b.path));
-    let manifest = SnapshotManifest {
+    Ok(SnapshotManifest {
         version: 1,
         entries,
-    };
+    })
+}
+
+/// スナップショット内容から決定論的なエクスポートマニフェスト文字列を生成する（読み取り専用）。
+pub fn export_snapshot_manifest(snapshot_dir: &Path) -> io::Result<String> {
+    validate_directory_leaf(snapshot_dir, "スナップショット")?;
+    let manifest = build_manifest_from_snapshot(snapshot_dir)?;
+    Ok(encode_manifest(&manifest))
+}
+
+fn write_manifest_for_snapshot(snapshot_dir: &Path) -> io::Result<()> {
+    let manifest = build_manifest_from_snapshot(snapshot_dir)?;
     let target = manifest_path_for_snapshot_dir(snapshot_dir);
     let tmp = target.with_file_name(format!(
         ".{}.tmp-{}",
@@ -2158,5 +2184,115 @@ mod tests {
             fs::read_to_string(outside.join("secret.txt")).unwrap(),
             "outside"
         );
+    }
+
+    #[test]
+    fn export_manifest_is_deterministic_and_verifies_ok() {
+        let layout = TempLayout::new();
+        let ws = create_workspace_with_files(&layout, "ws");
+        let snaps = layout.path("snaps");
+        fs::write(ws.join("a.txt"), "alpha").unwrap();
+        fs::write(ws.join("sub/b.txt"), "beta").unwrap();
+        let rec = create_snapshot(&ws, &snaps).unwrap();
+
+        let m1 = export_snapshot_manifest(&rec.path).unwrap();
+        let m2 = export_snapshot_manifest(&rec.path).unwrap();
+        assert_eq!(m1, m2, "export must be deterministic");
+        assert!(m1.starts_with("HAKO-SNAPSHOT-MANIFEST-V1\n"));
+        assert!(m1.contains(" a.txt\n"));
+        assert!(
+            m1.contains(" sub/b.txt\n")
+                || m1.contains(" sub%2Fb.txt\n")
+                || m1.contains("sub/b.txt")
+        );
+
+        let report = verify_snapshot(&rec.path).unwrap();
+        assert!(report.ok);
+        assert!(!report.legacy);
+        assert!(report.issues.is_empty());
+    }
+
+    #[test]
+    fn verify_detects_tampered_and_missing_files() {
+        let layout = TempLayout::new();
+        let ws = create_workspace_with_files(&layout, "ws");
+        let snaps = layout.path("snaps");
+        fs::write(ws.join("a.txt"), "alpha").unwrap();
+        fs::write(ws.join("sub/b.txt"), "beta").unwrap();
+        let rec = create_snapshot(&ws, &snaps).unwrap();
+
+        // tamper
+        fs::write(rec.path.join("a.txt"), "tampered").unwrap();
+        let report = verify_snapshot(&rec.path).unwrap();
+        assert!(!report.ok);
+        assert!(report
+            .issues
+            .iter()
+            .any(|i| i.kind == "hash_mismatch" && i.path == "a.txt"));
+
+        // restore then remove
+        fs::write(rec.path.join("a.txt"), "alpha").unwrap();
+        fs::remove_file(rec.path.join("sub/b.txt")).unwrap();
+        let report = verify_snapshot(&rec.path).unwrap();
+        assert!(!report.ok);
+        assert!(report
+            .issues
+            .iter()
+            .any(|i| i.kind == "missing" && i.path == "sub/b.txt"));
+    }
+
+    #[test]
+    fn verify_rejects_manifest_path_traversal_fail_closed() {
+        let layout = TempLayout::new();
+        let ws = create_workspace_with_files(&layout, "ws");
+        let snaps = layout.path("snaps");
+        fs::write(ws.join("a.txt"), "alpha").unwrap();
+        let rec = create_snapshot(&ws, &snaps).unwrap();
+
+        let manifest_path = manifest_path_for_snapshot_dir(&rec.path);
+        let evil = "HAKO-SNAPSHOT-MANIFEST-V1\n".to_string()
+            + &format!("{} 5 ../escape.txt\n", sha256_hex(b"alpha"));
+        fs::write(&manifest_path, evil).unwrap();
+
+        let err = verify_snapshot(&rec.path).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let msg = err.to_string();
+        assert!(msg.contains("unsafe manifest path") || msg.contains("パストラバーサル"));
+    }
+
+    #[test]
+    fn verify_rejects_absolute_and_symlink_manifest_entries_fail_closed() {
+        let layout = TempLayout::new();
+        let ws = create_workspace_with_files(&layout, "ws");
+        let snaps = layout.path("snaps");
+        fs::write(ws.join("a.txt"), "alpha").unwrap();
+        let rec = create_snapshot(&ws, &snaps).unwrap();
+        let manifest_path = manifest_path_for_snapshot_dir(&rec.path);
+
+        let abs_manifest = "HAKO-SNAPSHOT-MANIFEST-V1\n".to_string()
+            + &format!("{} 5 /tmp/abs.txt\n", sha256_hex(b"alpha"));
+        fs::write(&manifest_path, abs_manifest).unwrap();
+        let err = verify_snapshot(&rec.path).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // symlink inside snapshot should be reported (fail-closed report)
+        fs::remove_file(&manifest_path).unwrap();
+        let rec2 = create_snapshot(&ws, &snaps).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside = layout.path("outside.txt");
+            fs::write(&outside, "outside").unwrap();
+            // replace a real file with symlink
+            fs::remove_file(rec2.path.join("a.txt")).unwrap();
+            symlink(&outside, rec2.path.join("a.txt")).unwrap();
+            let report = verify_snapshot(&rec2.path).unwrap();
+            assert!(!report.ok);
+            assert!(report.issues.iter().any(|i| i.kind == "symlink"));
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = rec2;
+        }
     }
 }
