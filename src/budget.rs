@@ -1,3 +1,5 @@
+//! 日次の実行回数・変更行数予算の永続化と判定。
+
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
@@ -6,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// `BudgetGuard` 構造体。
 pub struct BudgetGuard {
     daily_run_limit: u32,
     runs_used: u32,
@@ -15,6 +18,7 @@ pub struct BudgetGuard {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// `BudgetStatus` 列挙型。
 pub enum BudgetStatus {
     Allowed {
         remaining_runs: u32,
@@ -87,10 +91,12 @@ struct PersistedBudget {
 }
 
 impl BudgetGuard {
+    /// `new` を処理する。
     pub fn new(daily_run_limit: u32, daily_yen_limit: u32) -> Self {
         Self::with_date(today_date_key(), daily_run_limit, daily_yen_limit)
     }
 
+    /// `with_date` を処理する。
     pub fn with_date(
         date_key: impl Into<String>,
         daily_run_limit: u32,
@@ -110,6 +116,7 @@ impl BudgetGuard {
         Self::load_or_new_for_date(path, daily_run_limit, daily_yen_limit, &today_date_key())
     }
 
+    /// `load_or_new_for_date` を処理する。
     pub fn load_or_new_for_date(
         path: &Path,
         daily_run_limit: u32,
@@ -176,6 +183,7 @@ impl BudgetGuard {
         Ok(())
     }
 
+    /// `check` を処理する。
     pub fn check(&self, estimated_yen: u32) -> BudgetStatus {
         if self.runs_used >= self.daily_run_limit {
             return BudgetStatus::Exhausted {
@@ -199,30 +207,37 @@ impl BudgetGuard {
         self.yen_used = self.yen_used.saturating_add(spent_yen);
     }
 
+    /// `remaining_runs` を処理する。
     pub fn remaining_runs(&self) -> u32 {
         self.daily_run_limit.saturating_sub(self.runs_used)
     }
 
+    /// `remaining_yen` を処理する。
     pub fn remaining_yen(&self) -> u32 {
         self.daily_yen_limit.saturating_sub(self.yen_used)
     }
 
+    /// `date_key` を処理する。
     pub fn date_key(&self) -> &str {
         &self.date_key
     }
 
+    /// `runs_used` を処理する。
     pub fn runs_used(&self) -> u32 {
         self.runs_used
     }
 
+    /// `yen_used` を処理する。
     pub fn yen_used(&self) -> u32 {
         self.yen_used
     }
 
+    /// `daily_run_limit` を処理する。
     pub fn daily_run_limit(&self) -> u32 {
         self.daily_run_limit
     }
 
+    /// `daily_yen_limit` を処理する。
     pub fn daily_yen_limit(&self) -> u32 {
         self.daily_yen_limit
     }
@@ -310,6 +325,7 @@ impl BudgetGuard {
     }
 }
 
+/// `today_date_key` を処理する。
 pub fn today_date_key() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -318,6 +334,7 @@ pub fn today_date_key() -> String {
     date_key_from_unix_secs(secs)
 }
 
+/// `date_key_from_unix_secs` を処理する。
 pub fn date_key_from_unix_secs(secs: u64) -> String {
     let days = (secs / 86_400) as i64;
     let (year, month, day) = civil_from_days(days);
@@ -374,6 +391,7 @@ fn parse_budget_file(content: &str) -> Option<PersistedBudget> {
     })
 }
 
+/// `is_valid_date_key` を処理する。
 pub fn is_valid_date_key(value: &str) -> bool {
     let bytes = value.as_bytes();
     if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
@@ -681,5 +699,23 @@ mod tests {
         assert_eq!(s.level, BudgetAlertLevel::Warn);
         assert_eq!(s.runs_remaining, 2);
         assert_eq!(s.yen_remaining, 20);
+    }
+
+    #[test]
+    fn boundary_zero_and_large_values_do_not_panic() {
+        let b = BudgetGuard::new(0, 0);
+        let s = b.check(0);
+        assert!(matches!(s, BudgetStatus::Exhausted { .. }));
+
+        let mut big = BudgetGuard::new(u32::MAX, u32::MAX);
+        for _ in 0..3 {
+            let status = big.check(10);
+            assert!(matches!(status, BudgetStatus::Allowed { .. }));
+            big.record_success(10);
+        }
+        // still within large limits; should not panic
+        let status = big.check(0);
+        assert!(matches!(status, BudgetStatus::Allowed { .. }));
+        assert_eq!(big.runs_used(), 3);
     }
 }
