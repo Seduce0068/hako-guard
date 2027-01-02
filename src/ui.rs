@@ -18,7 +18,10 @@ use crate::inspector::{
 };
 use crate::snapshot;
 
-const MAX_REQUEST_BYTES: usize = 256 * 1024;
+const MAX_HEADER_BYTES: usize = 16 * 1024;
+const MAX_BODY_BYTES: usize = 64 * 1024;
+const MAX_HEADER_COUNT: usize = 64;
+const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 pub const BUDGET_STATE_FILE_NAME: &str = ".hako-budget.state";
 const INSPECTOR_ID: &str = "local-inspector";
@@ -117,6 +120,8 @@ impl HttpResponse {
             headers: vec![
                 ("Cache-Control", "no-store"),
                 ("X-Content-Type-Options", "nosniff"),
+                ("X-Frame-Options", "DENY"),
+                ("Referrer-Policy", "no-referrer"),
             ],
         }
     }
@@ -129,6 +134,8 @@ impl HttpResponse {
             headers: vec![
                 ("Cache-Control", "no-store"),
                 ("X-Content-Type-Options", "nosniff"),
+                ("X-Frame-Options", "DENY"),
+                ("Referrer-Policy", "no-referrer"),
                 ("Content-Security-Policy", CONTENT_SECURITY_POLICY),
             ],
         }
@@ -516,50 +523,56 @@ fn handle_connection(stream: &mut TcpStream, state: &SharedState) -> io::Result<
             break None;
         }
         raw.extend_from_slice(&buf[..n]);
-        if raw.len() > MAX_REQUEST_BYTES {
+        if raw.len() > MAX_HEADER_BYTES && find_subslice(&raw, b"\r\n\r\n").is_none() {
             break None;
         }
         if let Some(pos) = find_subslice(&raw, b"\r\n\r\n") {
+            if pos > MAX_HEADER_BYTES {
+                break None;
+            }
             break Some(pos);
         }
     };
     let Some(header_end) = header_end else {
         return write_response(
             stream,
-            &HttpResponse::error(400, "リクエストを読み取れませんでした。"),
+            &HttpResponse::error(400, "リクエストヘッダを読み取れませんでした。"),
         );
     };
 
-    let head = String::from_utf8_lossy(&raw[..header_end]);
-    let mut content_length = 0usize;
-    for line in head.split("\r\n").skip(1) {
-        if let Some((name, value)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("content-length") {
-                content_length = match value.trim().parse::<usize>() {
-                    Ok(length) => length,
-                    Err(_) => {
-                        return write_response(
-                            stream,
-                            &HttpResponse::error(400, "Content-Length を読み取れませんでした。"),
-                        );
-                    }
-                };
-            }
+    if let Err(message) = validate_header_bytes(&raw[..header_end]) {
+        return write_response(stream, &HttpResponse::error(400, message));
+    }
+
+    let content_length = match parse_content_length(&raw[..header_end]) {
+        Ok(length) => length,
+        Err(ContentLengthError::Bad) => {
+            return write_response(
+                stream,
+                &HttpResponse::error(400, "Content-Length が不正です。"),
+            );
         }
-    }
+        Err(ContentLengthError::TooLarge) => {
+            return write_response(
+                stream,
+                &HttpResponse::error(413, "リクエストボディが大きすぎます。"),
+            );
+        }
+    };
+
     let total = header_end + 4 + content_length;
-    if total > MAX_REQUEST_BYTES {
-        return write_response(
-            stream,
-            &HttpResponse::error(400, "リクエストが大きすぎます。"),
-        );
-    }
     while raw.len() < total {
         let n = stream.read(&mut buf)?;
         if n == 0 {
             break;
         }
         raw.extend_from_slice(&buf[..n]);
+        if raw.len() > total {
+            return write_response(
+                stream,
+                &HttpResponse::error(413, "リクエストボディが大きすぎます。"),
+            );
+        }
     }
     if raw.len() < total {
         return write_response(
@@ -571,7 +584,14 @@ fn handle_connection(stream: &mut TcpStream, state: &SharedState) -> io::Result<
 
     let response = match parse_http_request(&raw) {
         Ok(request) => handle_request(&request, state),
-        Err(message) => HttpResponse::error(400, message),
+        Err(message) => {
+            let status = if message.contains("ボディが大きすぎます") {
+                413
+            } else {
+                400
+            };
+            HttpResponse::error(status, message)
+        }
     };
     write_response(stream, &response)
 }
@@ -581,8 +601,145 @@ fn write_response(stream: &mut TcpStream, response: &HttpResponse) -> io::Result
     stream.flush()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContentLengthError {
+    Bad,
+    TooLarge,
+}
+
+fn validate_header_bytes(head: &[u8]) -> Result<(), &'static str> {
+    if head.len() > MAX_HEADER_BYTES {
+        return Err("HTTP ヘッダが大きすぎます。");
+    }
+    // Reject bare CR or bare LF (invalid CRLF).
+    let mut i = 0usize;
+    while i < head.len() {
+        match head[i] {
+            b'\r' => {
+                if head.get(i + 1) != Some(&b'\n') {
+                    return Err("HTTP ヘッダの改行が不正です。");
+                }
+                i += 2;
+            }
+            b'\n' => {
+                return Err("HTTP ヘッダの改行が不正です。");
+            }
+            _ => i += 1,
+        }
+    }
+
+    let mut header_count = 0usize;
+    // split by CRLF
+    let mut start = 0usize;
+    let mut line_index = 0usize;
+    while start <= head.len() {
+        let end = find_subslice(&head[start..], b"\r\n")
+            .map(|p| start + p)
+            .unwrap_or(head.len());
+        let line = &head[start..end];
+        if line_index == 0 {
+            if line.is_empty() {
+                return Err("リクエスト行がありません。");
+            }
+            if line.len() > MAX_HEADER_LINE_BYTES {
+                return Err("リクエスト行が長すぎます。");
+            }
+        } else if !line.is_empty() {
+            header_count += 1;
+            if header_count > MAX_HEADER_COUNT {
+                return Err("HTTP ヘッダ数が多すぎます。");
+            }
+            if line.len() > MAX_HEADER_LINE_BYTES {
+                return Err("HTTP ヘッダが長すぎます。");
+            }
+            if !line.contains(&b':') {
+                return Err("HTTP ヘッダの形式が不正です。");
+            }
+            // reject obs-fold (continuation line starting with SP/HT)
+            if matches!(line.first(), Some(b' ' | b'\t')) {
+                return Err("HTTP ヘッダの形式が不正です。");
+            }
+        }
+        if end == head.len() {
+            break;
+        }
+        start = end + 2;
+        line_index += 1;
+    }
+    Ok(())
+}
+
+fn parse_content_length(head: &[u8]) -> Result<usize, ContentLengthError> {
+    let mut values: Vec<String> = Vec::new();
+    let mut start = 0usize;
+    let mut line_index = 0usize;
+    while start <= head.len() {
+        let end = find_subslice(&head[start..], b"\r\n")
+            .map(|p| start + p)
+            .unwrap_or(head.len());
+        let line = &head[start..end];
+        if line_index > 0 && !line.is_empty() {
+            if let Some(colon) = line.iter().position(|b| *b == b':') {
+                let name = &line[..colon];
+                let value = &line[colon + 1..];
+                if name.eq_ignore_ascii_case(b"content-length") {
+                    let value = trim_ascii_ws(value);
+                    let value_str =
+                        std::str::from_utf8(value).map_err(|_| ContentLengthError::Bad)?;
+                    values.push(value_str.to_string());
+                }
+            }
+        }
+        if end == head.len() {
+            break;
+        }
+        start = end + 2;
+        line_index += 1;
+    }
+    if values.is_empty() {
+        return Ok(0);
+    }
+    if values.len() > 1 {
+        return Err(ContentLengthError::Bad);
+    }
+    let raw = values[0].trim();
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ContentLengthError::Bad);
+    }
+    // reject absurdly long numeric strings to avoid overflow surprises
+    if raw.len() > 18 {
+        return Err(ContentLengthError::TooLarge);
+    }
+    let parsed = raw.parse::<u64>().map_err(|_| ContentLengthError::Bad)?;
+    if parsed > (MAX_BODY_BYTES as u64) {
+        return Err(ContentLengthError::TooLarge);
+    }
+    Ok(parsed as usize)
+}
+
+fn trim_ascii_ws(bytes: &[u8]) -> &[u8] {
+    let mut start = 0usize;
+    let mut end = bytes.len();
+    while start < end && matches!(bytes[start], b' ' | b'\t') {
+        start += 1;
+    }
+    while end > start && matches!(bytes[end - 1], b' ' | b'\t') {
+        end -= 1;
+    }
+    &bytes[start..end]
+}
+
+fn validate_host_header(request: &HttpRequest) -> Result<(), &'static str> {
+    let host = request.header("host").ok_or("Host ヘッダが必要です。")?;
+    if !is_local_host_header(host) {
+        return Err("Host ヘッダが不正です。");
+    }
+    Ok(())
+}
+
 pub fn parse_http_request(raw: &[u8]) -> Result<HttpRequest, &'static str> {
     let split = find_subslice(raw, b"\r\n\r\n").ok_or("HTTP ヘッダが読み取れませんでした。")?;
+    validate_header_bytes(&raw[..split])?;
     let head = std::str::from_utf8(&raw[..split]).map_err(|_| "HTTP ヘッダが不正です。")?;
     let mut lines = head.split("\r\n");
     let request_line = lines.next().ok_or("リクエスト行がありません。")?;
@@ -595,22 +752,60 @@ pub fn parse_http_request(raw: &[u8]) -> Result<HttpRequest, &'static str> {
     let path = target.split('?').next().unwrap_or(target).to_string();
     let mut headers = Vec::new();
     for line in lines {
-        if line.trim().is_empty() {
+        if line.is_empty() {
             continue;
         }
         let (name, value) = line
             .split_once(':')
             .ok_or("HTTP ヘッダの形式が不正です。")?;
-        headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+        let name = name.trim();
+        let value = value.trim();
+        if name.is_empty() {
+            return Err("HTTP ヘッダ名が不正です。");
+        }
+        headers.push((name.to_ascii_lowercase(), value.to_string()));
     }
-    let body = String::from_utf8(raw[split + 4..].to_vec())
+    if headers.len() > MAX_HEADER_COUNT {
+        return Err("HTTP ヘッダ数が多すぎます。");
+    }
+    // Reject duplicate or invalid Content-Length.
+    let content_lengths: Vec<&str> = headers
+        .iter()
+        .filter(|(name, _)| name == "content-length")
+        .map(|(_, value)| value.as_str())
+        .collect();
+    if content_lengths.len() > 1 {
+        return Err("Content-Length が不正です。");
+    }
+    let host_count = headers.iter().filter(|(name, _)| name == "host").count();
+    if host_count > 1 {
+        return Err("Host ヘッダが不正です。");
+    }
+    if let Some(value) = content_lengths.first() {
+        if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("Content-Length が不正です。");
+        }
+        let parsed = value
+            .parse::<u64>()
+            .map_err(|_| "Content-Length が不正です。")?;
+        if parsed > (MAX_BODY_BYTES as u64) {
+            return Err("リクエストボディが大きすぎます。");
+        }
+    }
+    let body_bytes = &raw[split + 4..];
+    if body_bytes.len() > MAX_BODY_BYTES {
+        return Err("リクエストボディが大きすぎます。");
+    }
+    let body = String::from_utf8(body_bytes.to_vec())
         .map_err(|_| "リクエスト本文が UTF-8 ではありません。")?;
-    Ok(HttpRequest {
+    let request = HttpRequest {
         method,
         path,
         headers,
         body,
-    })
+    };
+    validate_host_header(&request)?;
+    Ok(request)
 }
 
 pub fn handle_request(request: &HttpRequest, state: &SharedState) -> HttpResponse {
@@ -667,16 +862,37 @@ fn is_local_host_header(value: &str) -> bool {
     if value.is_empty() || value.contains('@') {
         return false;
     }
-    let host = match value.split_once(':') {
-        Some((host, port)) => {
+    let host = if let Some(rest) = value.strip_prefix('[') {
+        // IPv6 in brackets: [::1]:port or [::1]
+        let Some(end) = rest.find(']') else {
+            return false;
+        };
+        let host = &rest[..end];
+        let after = &rest[end + 1..];
+        if let Some(port) = after.strip_prefix(':') {
             if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
                 return false;
             }
-            host
+        } else if !after.is_empty() {
+            return false;
         }
-        None => value,
+        host
+    } else {
+        match value.rsplit_once(':') {
+            Some((host, port))
+                if !host.is_empty()
+                    && !port.is_empty()
+                    && port.bytes().all(|b| b.is_ascii_digit())
+                    && !host.contains(':') =>
+            {
+                host
+            }
+            _ => value,
+        }
     };
-    host.eq_ignore_ascii_case("127.0.0.1") || host.eq_ignore_ascii_case("localhost")
+    host.eq_ignore_ascii_case("127.0.0.1")
+        || host.eq_ignore_ascii_case("localhost")
+        || host.eq_ignore_ascii_case("::1")
 }
 
 fn is_local_origin_header(value: &str) -> bool {
@@ -1325,6 +1541,7 @@ fn status_reason(status: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        413 => "Payload Too Large",
         500 => "Internal Server Error",
         _ => "Unknown",
     }
@@ -2089,7 +2306,7 @@ mod tests {
         assert_eq!(request.header("host"), Some("127.0.0.1:18420"));
         assert_eq!(request.header("origin"), Some("http://127.0.0.1:18420"));
         assert_eq!(request.body, r#"{"preset":"read_only"}"#);
-        assert!(parse_http_request(b"GET / HTTP/1.1\r\n\r\n").is_ok());
+        assert!(parse_http_request(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").is_ok());
         assert!(parse_http_request(b"broken").is_err());
     }
 
@@ -2384,5 +2601,134 @@ mod tests {
         assert!(response.starts_with("HTTP/1.1 200 OK"));
         assert!(response.contains("Content-Type: application/json; charset=utf-8"));
         assert!(response.contains("\"preset\":\"workspace_only\""));
+    }
+
+    fn roundtrip_raw(request: &[u8]) -> String {
+        let layout = UiTestLayout::new();
+        let state = new_shared_state(&layout.workspace());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_state = Arc::clone(&state);
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = handle_connection(&mut stream, &server_state);
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        let _ = client.write_all(request);
+        let _ = client.shutdown(std::net::Shutdown::Write);
+        let mut response = Vec::new();
+        let _ = client.read_to_end(&mut response);
+        let _ = server.join();
+        String::from_utf8_lossy(&response).to_string()
+    }
+
+    #[test]
+    fn rejects_oversized_body_with_413() {
+        let too_large = MAX_BODY_BYTES + 1;
+        let request = format!(
+            "POST /api/preset HTTP/1.1\r\nHost: 127.0.0.1:18420\r\nOrigin: http://127.0.0.1:18420\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            too_large
+        );
+        let response = roundtrip_raw(request.as_bytes());
+        assert!(
+            response.starts_with("HTTP/1.1 413 Payload Too Large"),
+            "response={response}"
+        );
+        assert!(response.contains("X-Content-Type-Options: nosniff"));
+        assert!(response.contains("X-Frame-Options: DENY"));
+        assert!(response.contains("Cache-Control: no-store"));
+    }
+
+    #[test]
+    fn rejects_invalid_host_header() {
+        let request =
+            b"GET /api/state HTTP/1.1\r\nHost: evil.example.com\r\nConnection: close\r\n\r\n";
+        let response = roundtrip_raw(request);
+        assert!(
+            response.starts_with("HTTP/1.1 400 Bad Request"),
+            "response={response}"
+        );
+        assert!(response.contains("Host"));
+
+        let missing_host = b"GET /api/state HTTP/1.1\r\nConnection: close\r\n\r\n";
+        let response = roundtrip_raw(missing_host);
+        assert!(
+            response.starts_with("HTTP/1.1 400 Bad Request"),
+            "response={response}"
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_or_duplicate_content_length() {
+        let bad = b"POST /api/preset HTTP/1.1\r\nHost: 127.0.0.1:18420\r\nOrigin: http://127.0.0.1:18420\r\nContent-Length: nope\r\nConnection: close\r\n\r\n{}";
+        let response = roundtrip_raw(bad);
+        assert!(
+            response.starts_with("HTTP/1.1 400 Bad Request"),
+            "response={response}"
+        );
+
+        let dup = b"POST /api/preset HTTP/1.1\r\nHost: 127.0.0.1:18420\r\nOrigin: http://127.0.0.1:18420\r\nContent-Length: 2\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+        let response = roundtrip_raw(dup);
+        assert!(
+            response.starts_with("HTTP/1.1 400 Bad Request"),
+            "response={response}"
+        );
+
+        let negative = b"POST /api/preset HTTP/1.1\r\nHost: 127.0.0.1:18420\r\nOrigin: http://127.0.0.1:18420\r\nContent-Length: -1\r\nConnection: close\r\n\r\n";
+        let response = roundtrip_raw(negative);
+        assert!(
+            response.starts_with("HTTP/1.1 400 Bad Request"),
+            "response={response}"
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_crlf_and_header_limits() {
+        let bad_crlf =
+            b"GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:18420\nConnection: close\r\n\r\n";
+        let response = roundtrip_raw(bad_crlf);
+        assert!(
+            response.starts_with("HTTP/1.1 400 Bad Request"),
+            "response={response}"
+        );
+
+        let mut many_headers = String::from("GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:18420\r\n");
+        for i in 0..70 {
+            many_headers.push_str(&format!("X-H{i}: v\r\n"));
+        }
+        many_headers.push_str("\r\n");
+        let response = roundtrip_raw(many_headers.as_bytes());
+        assert!(
+            response.starts_with("HTTP/1.1 400 Bad Request"),
+            "response={response}"
+        );
+    }
+
+    #[test]
+    fn sets_connection_timeouts_and_security_headers() {
+        let layout = UiTestLayout::new();
+        let state = new_shared_state(&layout.workspace());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let (mut server_stream, _) = listener.accept().unwrap();
+        // Close client to make server return after reading EOF (header incomplete).
+        drop(client);
+        let _ = handle_connection(&mut server_stream, &state);
+        assert_eq!(server_stream.read_timeout().unwrap(), Some(IO_TIMEOUT));
+        assert_eq!(server_stream.write_timeout().unwrap(), Some(IO_TIMEOUT));
+
+        let response = handle_request(&local_request("GET", "/", ""), &state);
+        let headers = &response.headers;
+        assert!(headers
+            .iter()
+            .any(|(n, v)| *n == "X-Content-Type-Options" && *v == "nosniff"));
+        assert!(headers
+            .iter()
+            .any(|(n, v)| *n == "X-Frame-Options" && *v == "DENY"));
+        assert!(headers
+            .iter()
+            .any(|(n, v)| *n == "Cache-Control" && *v == "no-store"));
+        assert!(headers.iter().any(|(n, _)| *n == "Content-Security-Policy"));
     }
 }
