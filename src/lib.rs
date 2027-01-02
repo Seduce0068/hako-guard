@@ -15,6 +15,8 @@
 pub mod audit;
 /// 日次予算（実行回数/変更行数）の管理。
 pub mod budget;
+/// 設定ファイルの読込・保存・初期化・診断。
+pub mod config;
 /// ウォッチドッグと復旧フローの状態機械。
 pub mod escape_hatch;
 /// Fail-Closed ポリシー評価と作業フォルダ境界チェック。
@@ -25,5 +27,7 @@ pub mod inspector;
 pub mod runner;
 /// 作業フォルダのスナップショット作成・差分・復元。
 pub mod snapshot;
+/// 秘密情報をマスクしたサポートバンドル出力。
+pub mod support;
 /// ローカル専用の最小 HTTP UI。
 pub mod ui;
