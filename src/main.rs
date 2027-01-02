@@ -56,34 +56,61 @@ fn main() {
             }
         }
         "snapshot" => {
-            let ws = PathBuf::from(args.get(2).map(String::as_str).unwrap_or("./demo-box"));
-            let snap_root = ws.join(".hako-snapshots");
-            match snapshot::create_snapshot(&ws, &snap_root) {
-                Ok(rec) => println!(
-                    "スナップショット作成完了: {} ({} 件)",
-                    rec.id, rec.file_count
-                ),
-                Err(err) => {
-                    eprintln!("スナップショット作成に失敗しました: {}", err);
-                    eprintln!("ヒント: ワークスペースのパスと書き込み権限を確認してください。");
-                    process::exit(1);
+            // subcommands: snapshot diff/restore ... ; otherwise create snapshot (backward compat)
+            let sub = args.get(2).map(String::as_str);
+            match sub {
+                Some("diff") => cmd_snapshot_diff(&args[3..]),
+                Some("restore") => cmd_snapshot_restore(&args[3..]),
+                _ => {
+                    let ws = PathBuf::from(sub.unwrap_or("./demo-box"));
+                    let snap_root = ws.join(".hako-snapshots");
+                    match snapshot::create_snapshot(&ws, &snap_root) {
+                        Ok(rec) => println!(
+                            "スナップショット作成完了: {} ({} 件)",
+                            rec.id, rec.file_count
+                        ),
+                        Err(err) => {
+                            eprintln!("スナップショット作成に失敗しました: {}", err);
+                            eprintln!(
+                                "ヒント: ワークスペースのパスと書き込み権限を確認してください。"
+                            );
+                            process::exit(1);
+                        }
+                    }
                 }
             }
         }
         "restore" => {
             if args.len() < 4 {
-                eprintln!("使い方: hako-guard restore <snapshot_dir> <workspace_dir>");
+                eprintln!("使い方: hako-guard restore <snapshot_dir> <workspace_dir> [--file <REL_PATH> ...] [--dry-run]");
                 eprintln!("ヒント: `hako-guard snapshots <WORKSPACE_DIR>` で復元元を確認し、簡単に戻すなら `hako-guard undo --workspace <WORKSPACE_DIR>` が使えます。");
                 process::exit(1);
             }
             let snap_dir = PathBuf::from(&args[2]);
             let ws = PathBuf::from(&args[3]);
-            match snapshot::restore_snapshot(&snap_dir, &ws) {
-                Ok(n) => println!("完全復元完了: {} 件", n),
-                Err(err) => {
-                    eprintln!("復元に失敗しました: {}", err);
-                    eprintln!("ヒント: スナップショットのパスとワークスペースを確認してください。`hako-guard snapshots <WORKSPACE_DIR>` で一覧を確認できます。");
+            let files = parse_file_args(&args[4..]);
+            let dry_run = has_flag(&args[4..], "--dry-run");
+            if files.is_empty() {
+                if dry_run {
+                    eprintln!("--dry-run は --file 指定時のみ使用できます。");
                     process::exit(1);
+                }
+                match snapshot::restore_snapshot(&snap_dir, &ws) {
+                    Ok(n) => println!("完全復元完了: {} 件", n),
+                    Err(err) => {
+                        eprintln!("復元に失敗しました: {}", err);
+                        eprintln!("ヒント: スナップショットのパスとワークスペースを確認してください。`hako-guard snapshots <WORKSPACE_DIR>` で一覧を確認できます。");
+                        process::exit(1);
+                    }
+                }
+            } else {
+                match snapshot::restore_files(&snap_dir, &ws, &files, dry_run) {
+                    Ok(result) => print_restore_files_result(&result, dry_run),
+                    Err(err) => {
+                        eprintln!("復元に失敗しました: {}", err);
+                        eprintln!("ヒント: スナップショットのパスとワークスペースを確認してください。`hako-guard snapshots <WORKSPACE_DIR>` で一覧を確認できます。");
+                        process::exit(1);
+                    }
                 }
             }
         }
@@ -107,22 +134,37 @@ fn main() {
             }
         }
         "diff" => {
+            // backward compat: hako-guard diff <snapshot_dir> <workspace_dir>
+            // new: hako-guard diff <snapshot_dir> <workspace_dir> --file <rel> [--file <rel>...]
             if args.len() < 4 {
-                eprintln!("使い方: hako-guard diff <snapshot_dir> <workspace_dir>");
+                eprintln!("使い方: hako-guard diff <snapshot_dir> <workspace_dir> [--file <REL_PATH> ...]");
                 eprintln!("ヒント: `hako-guard snapshots <WORKSPACE_DIR>` で比較するスナップショットを確認してください。");
                 process::exit(1);
             }
             let snap_dir = PathBuf::from(&args[2]);
             let ws = PathBuf::from(&args[3]);
-            match snapshot::diff_workspace_against_snapshot(&snap_dir, &ws) {
-                Ok(diff) => print_diff(&diff),
-                Err(err) => {
-                    eprintln!("差分の確認に失敗しました: {}", err);
-                    eprintln!("ヒント: `hako-guard snapshots <WORKSPACE_DIR>` でスナップショット名を確認してください。");
-                    process::exit(1);
+            let files = parse_file_args(&args[4..]);
+            if files.is_empty() {
+                match snapshot::diff_workspace_against_snapshot(&snap_dir, &ws) {
+                    Ok(diff) => print_diff(&diff),
+                    Err(err) => {
+                        eprintln!("差分の確認に失敗しました: {}", err);
+                        eprintln!("ヒント: `hako-guard snapshots <WORKSPACE_DIR>` でスナップショット名を確認してください。");
+                        process::exit(1);
+                    }
+                }
+            } else {
+                match snapshot::diff_files(&snap_dir, &ws, &files) {
+                    Ok(previews) => print_file_previews(&previews),
+                    Err(err) => {
+                        eprintln!("差分の確認に失敗しました: {}", err);
+                        eprintln!("ヒント: `hako-guard snapshots <WORKSPACE_DIR>` でスナップショット名を確認してください。");
+                        process::exit(1);
+                    }
                 }
             }
         }
+
         "log" => {
             let mut limit: usize = 20;
             let mut file = PathBuf::from("./demo-box/.hako-audit/audit.jsonl");
@@ -735,6 +777,173 @@ fn cmd_support_bundle(args: &[String]) -> Result<(), i32> {
     Ok(())
 }
 
+fn parse_file_args(args: &[String]) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--file" if i + 1 < args.len() => {
+                files.push(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            other if other.starts_with("--file=") => {
+                files.push(PathBuf::from(other.trim_start_matches("--file=")));
+                i += 1;
+            }
+            "--dry-run" => {
+                i += 1;
+            }
+            "--workspace" if i + 1 < args.len() => {
+                // consumed by caller when parsing --workspace
+                i += 2;
+            }
+            other if other.starts_with("--workspace=") => {
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    files
+}
+
+fn has_flag(args: &[String], flag: &str) -> bool {
+    args.iter().any(|a| a == flag)
+}
+
+fn get_opt(args: &[String], name: &str) -> Option<PathBuf> {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == name && i + 1 < args.len() {
+            return Some(PathBuf::from(&args[i + 1]));
+        }
+        if let Some(v) = args[i].strip_prefix(&format!("{name}=")) {
+            return Some(PathBuf::from(v));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn resolve_snapshot_target(id_or_dir: &str, workspace_hint: Option<&PathBuf>) -> PathBuf {
+    let p = PathBuf::from(id_or_dir);
+    if p.exists() {
+        return p;
+    }
+    if let Some(ws) = workspace_hint {
+        let root = resolve_snapshot_root(ws);
+        let cand = root.join(id_or_dir);
+        if cand.exists() {
+            return cand;
+        }
+    }
+    p
+}
+
+fn cmd_snapshot_diff(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("使い方: hako-guard snapshot diff <SNAPSHOT_ID_OR_DIR> --workspace <DIR> --file <REL_PATH> [...]");
+        process::exit(1);
+    }
+    let snap_arg = &args[0];
+    let workspace = get_opt(args, "--workspace");
+    let files = parse_file_args(&args[1..]);
+    let ws = workspace.unwrap_or_else(|| PathBuf::from("./demo-box"));
+    let snap_dir = resolve_snapshot_target(snap_arg, Some(&ws));
+    if files.is_empty() {
+        match snapshot::diff_workspace_against_snapshot(&snap_dir, &ws) {
+            Ok(diff) => print_diff(&diff),
+            Err(err) => {
+                eprintln!("差分の確認に失敗しました: {}", err);
+                process::exit(1);
+            }
+        }
+    } else {
+        match snapshot::diff_files(&snap_dir, &ws, &files) {
+            Ok(previews) => print_file_previews(&previews),
+            Err(err) => {
+                eprintln!("差分の確認に失敗しました: {}", err);
+                process::exit(1);
+            }
+        }
+    }
+}
+
+fn cmd_snapshot_restore(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("使い方: hako-guard snapshot restore <SNAPSHOT_ID_OR_DIR> --workspace <DIR> --file <REL_PATH> [...] [--dry-run]");
+        process::exit(1);
+    }
+    let snap_arg = &args[0];
+    let workspace = get_opt(args, "--workspace");
+    let files = parse_file_args(&args[1..]);
+    let dry_run = has_flag(args, "--dry-run");
+    let ws = workspace.unwrap_or_else(|| PathBuf::from("./demo-box"));
+    let snap_dir = resolve_snapshot_target(snap_arg, Some(&ws));
+    if files.is_empty() {
+        if dry_run {
+            eprintln!("--dry-run は --file 指定時のみ使用できます。");
+            process::exit(1);
+        }
+        match snapshot::restore_snapshot(&snap_dir, &ws) {
+            Ok(n) => println!("完全復元完了: {} 件", n),
+            Err(err) => {
+                eprintln!("復元に失敗しました: {}", err);
+                process::exit(1);
+            }
+        }
+    } else {
+        match snapshot::restore_files(&snap_dir, &ws, &files, dry_run) {
+            Ok(result) => print_restore_files_result(&result, dry_run),
+            Err(err) => {
+                eprintln!("復元に失敗しました: {}", err);
+                process::exit(1);
+            }
+        }
+    }
+}
+
+fn print_file_previews(previews: &[snapshot::FileDiffPreview]) {
+    for p in previews {
+        let status = match p.status {
+            snapshot::FileDiffStatus::Added => "added",
+            snapshot::FileDiffStatus::Modified => "modified",
+            snapshot::FileDiffStatus::Deleted => "deleted",
+            snapshot::FileDiffStatus::Unchanged => "unchanged",
+            snapshot::FileDiffStatus::Binary => "binary",
+            snapshot::FileDiffStatus::TooLarge => "too_large",
+        };
+        println!("=== {} ({}) ===", p.path.display(), status);
+        if !p.unified.is_empty() {
+            print!("{}", p.unified);
+            if !p.unified.ends_with('\n') {
+                println!();
+            }
+        }
+    }
+}
+
+fn print_restore_files_result(result: &snapshot::RestoreFilesResult, dry_run: bool) {
+    let mode = if dry_run { "dry-run" } else { "applied" };
+    println!(
+        "個別復元({}): restored={} deleted={} unchanged={}",
+        mode,
+        result.restored.len(),
+        result.deleted.len(),
+        result.unchanged.len()
+    );
+    for p in &result.restored {
+        println!("  restore: {}", p.display());
+    }
+    for p in &result.deleted {
+        println!("  delete:  {}", p.display());
+    }
+    for p in &result.unchanged {
+        println!("  skip:    {}", p.display());
+    }
+}
+
 fn print_usage() {
     let _lang = env::var("HAKO_GUARD_LANG").unwrap_or_else(|_| "ja".to_string());
     println!("hako-guard — 非エンジニア向けローカル外部ガバナー (MVP)");
@@ -744,8 +953,13 @@ fn print_usage() {
     println!("  hako-guard serve --workspace <DIR> --port <PORT>");
     println!("  hako-guard snapshot <WORKSPACE_DIR>");
     println!("  hako-guard restore <SNAPSHOT_DIR> <WORKSPACE_DIR>");
+    println!("  hako-guard restore <SNAPSHOT_DIR> <WORKSPACE_DIR> --file <REL_PATH> [--file <REL_PATH> ...] [--dry-run]");
     println!("  hako-guard snapshots <WORKSPACE_DIR>");
-    println!("  hako-guard diff <SNAPSHOT_DIR> <WORKSPACE_DIR>");
+    println!("  hako-guard diff <SNAPSHOT_DIR> <WORKSPACE_DIR> [--file <REL_PATH> ...]");
+    println!(
+        "  hako-guard snapshot diff <SNAPSHOT_ID_OR_DIR> --workspace <DIR> --file <REL_PATH> [...]"
+    );
+    println!("  hako-guard snapshot restore <SNAPSHOT_ID_OR_DIR> --workspace <DIR> --file <REL_PATH> [...] [--dry-run]");
     println!("  hako-guard log [--limit N] [--file <AUDIT_JSONL>]");
     println!("  hako-guard run [--workspace <DIR>] [--timeout <SECS>] [--auto-rollback] -- <CMD> [ARGS...]");
     println!("  hako-guard support-bundle [--workspace <DIR>] [--out <FILE>]  # 診断情報を秘密マスクして出力");
