@@ -17,6 +17,11 @@ fn main() {
     }
 
     match args[1].as_str() {
+        "support-bundle" | "support" => {
+            if let Err(code) = cmd_support_bundle(&args[2..]) {
+                process::exit(code);
+            }
+        }
         "serve" => {
             let mut workspace = PathBuf::from("./demo-box");
             let mut port: u16 = 18420;
@@ -298,6 +303,58 @@ fn print_run_report(report: &runner::RunReport) {
     }
 }
 
+fn cmd_support_bundle(args: &[String]) -> Result<(), i32> {
+    let mut workspace = PathBuf::from("./demo-box");
+    let mut out: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--workspace" if i + 1 < args.len() => {
+                workspace = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            a if a.starts_with("--workspace=") => {
+                workspace = PathBuf::from(a.trim_start_matches("--workspace="));
+                i += 1;
+            }
+            "--out" if i + 1 < args.len() => {
+                out = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            a if a.starts_with("--out=") => {
+                out = Some(PathBuf::from(a.trim_start_matches("--out=")));
+                i += 1;
+            }
+            "--help" | "-h" => {
+                print_usage();
+                return Ok(());
+            }
+            a if a.starts_with('-') => {
+                eprintln!("不明な引数です: {}", a);
+                eprintln!("ヒント: `hako-guard support-bundle --workspace <DIR> [--out <FILE>]` を確認してください。");
+                return Err(2);
+            }
+            _ => {
+                workspace = PathBuf::from(&args[i]);
+                i += 1;
+            }
+        }
+    }
+    let bundle = hako_guard::support::generate_support_bundle(&workspace);
+    if let Some(path) = out {
+        if let Err(err) = hako_guard::support::write_bundle_safely(&path, &bundle.json) {
+            eprintln!("サポートバンドルの出力に失敗しました: {}", err);
+            eprintln!("ヒント: 出力先パスが既存の通常ファイルか新規ファイルであること、シンボリックリンクでないことを確認してください。");
+            return Err(1);
+        }
+        println!("サポートバンドルを書き出しました: {}", path.display());
+        println!("注意: 秘密情報はマスクされていますが、共有前に内容を確認してください。");
+    } else {
+        print!("{}", bundle.json);
+    }
+    Ok(())
+}
+
 fn print_usage() {
     println!("hako-guard — 非エンジニア向けローカル外部ガバナー (MVP)");
     println!("使い方:");
@@ -308,6 +365,7 @@ fn print_usage() {
     println!("  hako-guard diff <SNAPSHOT_DIR> <WORKSPACE_DIR>");
     println!("  hako-guard log [--limit N] [--file <AUDIT_JSONL>]");
     println!("  hako-guard run [--workspace <DIR>] [--timeout <SECS>] [--auto-rollback] -- <CMD> [ARGS...]");
+    println!("  hako-guard support-bundle [--workspace <DIR>] [--out <FILE>]  # 診断情報を秘密マスクして出力");
 }
 
 fn print_audit_events(read: &audit::AuditRead) {
