@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use hako_guard::audit;
 use hako_guard::budget;
+use hako_guard::guard;
 use hako_guard::runner::{self, RunRequest};
 use hako_guard::snapshot;
 use hako_guard::ui;
@@ -137,6 +138,11 @@ fn main() {
         }
         "run" => {
             if let Err(code) = cmd_run(&args[2..]) {
+                process::exit(code);
+            }
+        }
+        "check" => {
+            if let Err(code) = cmd_check(&args[2..]) {
                 process::exit(code);
             }
         }
@@ -298,6 +304,176 @@ fn print_run_report(report: &runner::RunReport) {
     }
 }
 
+fn cmd_check(args: &[String]) -> Result<(), i32> {
+    let mut workspace = PathBuf::from(".");
+    let mut preset = guard::SafetyPreset::WorkspaceOnly;
+    let mut path: Option<String> = None;
+    let mut command: Option<String> = None;
+    let mut text: Option<String> = None;
+    let mut json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--workspace" if i + 1 < args.len() => {
+                workspace = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--preset" if i + 1 < args.len() => {
+                preset = match args[i + 1].as_str() {
+                    "readonly" | "read-only" => guard::SafetyPreset::ReadOnly,
+                    "workspace" | "workspace-only" => guard::SafetyPreset::WorkspaceOnly,
+                    "external" | "external-with-confirm" => {
+                        guard::SafetyPreset::ExternalWithConfirm
+                    }
+                    other => {
+                        eprintln!("不明なプリセットです: {other} (readonly|workspace|external)");
+                        return Err(2);
+                    }
+                };
+                i += 2;
+            }
+            "--path" if i + 1 < args.len() => {
+                path = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--cmd" if i + 1 < args.len() => {
+                command = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--text" if i + 1 < args.len() => {
+                text = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            "--help" | "-h" => {
+                print_usage();
+                return Ok(());
+            }
+            other => {
+                eprintln!("不明な引数です: {other}");
+                return Err(2);
+            }
+        }
+    }
+
+    let modes = [path.is_some(), command.is_some(), text.is_some()]
+        .iter()
+        .filter(|v| **v)
+        .count();
+    if modes != 1 {
+        eprintln!("check は --path / --cmd / --text のいずれか1つを指定してください。");
+        return Err(2);
+    }
+
+    if let Some(p) = path {
+        let res = guard::simulate_path_access(&workspace, std::path::Path::new(&p), preset);
+        if json {
+            println!(
+                "{{\"kind\":\"path\",\"allowed\":{},\"reason\":{},\"hint\":{},\"target\":{}}}",
+                if res.allowed { "true" } else { "false" },
+                json_str(&res.reason),
+                json_str(&res.hint),
+                json_str(&p)
+            );
+        } else if res.allowed {
+            println!("ALLOW path: {p}");
+            println!("理由: {}", res.reason);
+            println!("次の一手: {}", res.hint);
+        } else {
+            println!("DENY path: {p}");
+            println!("理由: {}", res.reason);
+            println!("次の一手: {}", res.hint);
+        }
+        return if res.allowed { Ok(()) } else { Err(2) };
+    }
+
+    if let Some(cmd) = command {
+        let res = guard::simulate_command(&cmd);
+        if json {
+            let pat = match &res.pattern {
+                Some(v) => json_str(v),
+                None => "null".to_string(),
+            };
+            println!(
+                "{{\"kind\":\"command\",\"allowed\":{},\"reason\":{},\"pattern\":{},\"hint\":{},\"target\":{}}}",
+                if res.allowed { "true" } else { "false" },
+                json_str(&res.reason),
+                pat,
+                json_str(&res.hint),
+                json_str(&cmd)
+            );
+        } else if res.allowed {
+            println!("ALLOW command");
+            println!("理由: {}", res.reason);
+            println!("次の一手: {}", res.hint);
+        } else {
+            println!("DENY command");
+            println!("理由: {}", res.reason);
+            if let Some(pat) = &res.pattern {
+                println!("該当パターン: {pat}");
+            }
+            println!("次の一手: {}", res.hint);
+        }
+        return if res.allowed { Ok(()) } else { Err(2) };
+    }
+
+    if let Some(input) = text {
+        let res = guard::simulate_secret_scan(&input);
+        if json {
+            let kind = match &res.kind {
+                Some(v) => json_str(v),
+                None => "null".to_string(),
+            };
+            let snippet = match &res.masked_snippet {
+                Some(v) => json_str(v),
+                None => "null".to_string(),
+            };
+            println!(
+                "{{\"kind\":\"secret\",\"detected\":{},\"secret_kind\":{},\"masked_snippet\":{},\"hint\":{}}}",
+                if res.detected { "true" } else { "false" },
+                kind,
+                snippet,
+                json_str(&res.hint)
+            );
+        } else if res.detected {
+            println!("DENY secret");
+            println!("種別: {}", res.kind.as_deref().unwrap_or("unknown"));
+            if let Some(snippet) = &res.masked_snippet {
+                println!("マスク済みスニペット: {snippet}");
+            }
+            println!("次の一手: {}", res.hint);
+        } else {
+            println!("ALLOW secret");
+            println!("理由: 既知の秘密情報パターンは検出されませんでした。");
+            println!("次の一手: {}", res.hint);
+        }
+        return if res.detected { Err(2) } else { Ok(()) };
+    }
+
+    Err(2)
+}
+
+fn json_str(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 fn print_usage() {
     println!("hako-guard — 非エンジニア向けローカル外部ガバナー (MVP)");
     println!("使い方:");
@@ -308,6 +484,7 @@ fn print_usage() {
     println!("  hako-guard diff <SNAPSHOT_DIR> <WORKSPACE_DIR>");
     println!("  hako-guard log [--limit N] [--file <AUDIT_JSONL>]");
     println!("  hako-guard run [--workspace <DIR>] [--timeout <SECS>] [--auto-rollback] -- <CMD> [ARGS...]");
+    println!("  hako-guard check [--workspace <DIR>] [--preset readonly|workspace|external] (--path <PATH> | --cmd <COMMAND> | --text <TEXT>) [--json]");
 }
 
 fn print_audit_events(read: &audit::AuditRead) {

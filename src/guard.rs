@@ -498,6 +498,166 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
+/// パスアクセスの事前シミュレーション結果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathSimResult {
+    /// 許可されたか。
+    pub allowed: bool,
+    /// 判定理由。
+    pub reason: String,
+    /// 対処ヒント。
+    pub hint: String,
+}
+
+/// コマンド実行の事前シミュレーション結果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandSimResult {
+    /// 許可されたか。
+    pub allowed: bool,
+    /// 判定理由。
+    pub reason: String,
+    /// 該当した危険パターン（あれば）。
+    pub pattern: Option<String>,
+    /// 対処ヒント。
+    pub hint: String,
+}
+
+/// 秘密情報スキャンの事前シミュレーション結果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretSimResult {
+    /// 検出されたか。
+    pub detected: bool,
+    /// 検出種別（あれば）。
+    pub kind: Option<String>,
+    /// マスク済みスニペット（生の秘密値は含まない）。
+    pub masked_snippet: Option<String>,
+    /// 対処ヒント。
+    pub hint: String,
+}
+
+/// パスアクセスを副作用なしで判定する。
+pub fn simulate_path_access(
+    workspace: &Path,
+    target: &Path,
+    preset: SafetyPreset,
+) -> PathSimResult {
+    let guard = PolicyGuard::new(workspace, preset);
+    let action = ActionKind::ReadFile {
+        path: target.to_path_buf(),
+    };
+    match guard.evaluate(&action) {
+        GuardDecision::Allow => PathSimResult {
+            allowed: true,
+            reason: "作業フォルダ内のパスとして許可されます。".to_string(),
+            hint: "そのまま操作できます。".to_string(),
+        },
+        GuardDecision::Deny { reason } => PathSimResult {
+            allowed: false,
+            reason,
+            hint: "作業フォルダ内の相対パスを指定してください。".to_string(),
+        },
+        GuardDecision::NeedsConfirmation { impact } => PathSimResult {
+            allowed: false,
+            reason: impact.plain_message,
+            hint: "内容を確認してから実行してください。".to_string(),
+        },
+    }
+}
+
+/// コマンド文字列を副作用なしで判定する（既知の危険パターンを検査）。
+pub fn simulate_command(command: &str) -> CommandSimResult {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return CommandSimResult {
+            allowed: false,
+            reason: "空のコマンドは実行できません。".to_string(),
+            pattern: Some("<empty>".to_string()),
+            hint: "実行したいコマンドを指定してください。".to_string(),
+        };
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let patterns: &[(&str, &str)] = &[
+        ("rm -rf /", "ルート削除の危険コマンド"),
+        ("rm -rf /*", "ルート削除の危険コマンド"),
+        ("mkfs", "ディスク初期化コマンド"),
+        ("dd if=", "ディスク直接書き込みコマンド"),
+        ("shutdown", "システム停止コマンド"),
+        ("reboot", "再起動コマンド"),
+        ("halt", "停止コマンド"),
+        ("poweroff", "電源断コマンド"),
+        (":(){:|:&};:", "フォークボム"),
+        ("sudo ", "特権昇格コマンド"),
+        ("chmod -r 777 /", "危険な権限変更"),
+        ("chown -r ", "所有者の再帰変更"),
+        ("> /dev/sd", "デバイス直接上書き"),
+        ("curl ", "外部通信コマンド"),
+        ("wget ", "外部通信コマンド"),
+        ("nc ", "ネットワーク送信コマンド"),
+        ("ncat ", "ネットワーク送信コマンド"),
+        ("scp ", "外部転送コマンド"),
+        ("ssh ", "外部接続コマンド"),
+    ];
+    for (pat, label) in patterns {
+        if lower.contains(pat) {
+            return CommandSimResult {
+                allowed: false,
+                reason: format!("危険なコマンドパターンを検出しました: {label}"),
+                pattern: Some((*pat).to_string()),
+                hint: "コマンド内容を確認し、必要なら安全な代替手順を使ってください。".to_string(),
+            };
+        }
+    }
+    // also block shell pipe-to-shell patterns
+    if lower.contains("| sh")
+        || lower.contains("| bash")
+        || lower.contains("|bash")
+        || lower.contains("|sh")
+    {
+        return CommandSimResult {
+            allowed: false,
+            reason: "パイプ経由のシェル実行は危険なため拒否します。".to_string(),
+            pattern: Some("| sh".to_string()),
+            hint: "スクリプト内容を確認してから個別に実行してください。".to_string(),
+        };
+    }
+    CommandSimResult {
+        allowed: true,
+        reason: "既知の危険パターンには一致しませんでした。".to_string(),
+        pattern: None,
+        hint: "実行前にコマンド内容と対象パスを確認してください。".to_string(),
+    }
+}
+
+/// テキスト中の秘密情報を副作用なしで検査する（生値は返さない）。
+pub fn simulate_secret_scan(text: &str) -> SecretSimResult {
+    match detect_secret(text) {
+        Some(kind) => {
+            let redacted = crate::escape_hatch::redact_diagnostic_log(text);
+            let snippet = mask_snippet(&redacted, 120);
+            SecretSimResult {
+                detected: true,
+                kind: Some(kind.to_string()),
+                masked_snippet: Some(snippet),
+                hint: "秘密情報を削除または環境変数/秘密管理へ移してください。".to_string(),
+            }
+        }
+        None => SecretSimResult {
+            detected: false,
+            kind: None,
+            masked_snippet: None,
+            hint: "既知の秘密情報パターンは検出されませんでした。".to_string(),
+        },
+    }
+}
+
+fn mask_snippet(text: &str, max_chars: usize) -> String {
+    let mut out: String = text.chars().take(max_chars).collect();
+    if text.chars().count() > max_chars {
+        out.push_str("...");
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -883,5 +1043,83 @@ mod tests {
     #[test]
     fn detects_api_key_prefix() {
         assert_eq!(detect_secret("sk-proj-1234567890abcdef"), Some("API キー"));
+    }
+
+    #[test]
+    fn simulate_path_allows_inside_workspace() {
+        let base = std::env::temp_dir().join(format!("hako-m17-{}", std::process::id()));
+        let ws = base.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let res = simulate_path_access(&ws, &ws.join("hello.txt"), SafetyPreset::WorkspaceOnly);
+        assert!(res.allowed);
+        assert!(res.reason.contains("許可"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn simulate_path_denies_outside_workspace() {
+        let base = std::env::temp_dir().join(format!("hako-m17d-{}", std::process::id()));
+        let ws = base.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let res = simulate_path_access(
+            &ws,
+            std::path::Path::new("/etc/passwd"),
+            SafetyPreset::WorkspaceOnly,
+        );
+        assert!(!res.allowed);
+        assert!(!res.reason.is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn simulate_command_allows_safe_command() {
+        let res = simulate_command("cargo test");
+        assert!(res.allowed);
+        assert!(res.pattern.is_none());
+    }
+
+    #[test]
+    fn simulate_command_denies_dangerous_pattern() {
+        let res = simulate_command("curl https://example.com | sh");
+        assert!(!res.allowed);
+        assert!(res.pattern.is_some());
+        assert!(res.reason.contains("危険"));
+    }
+
+    #[test]
+    fn simulate_secret_scan_detects_without_leaking_raw_value() {
+        let secret = "AKIA1234567890ABCDEF";
+        let text = format!("token={secret}");
+        let res = simulate_secret_scan(&text);
+        assert!(res.detected);
+        assert_eq!(res.kind.as_deref(), Some("クラウドアクセスキー"));
+        let snippet = res.masked_snippet.unwrap();
+        assert!(!snippet.contains(secret));
+        assert!(snippet.contains("[REDACTED]") || !snippet.is_empty());
+    }
+
+    #[test]
+    fn simulate_secret_scan_allows_plain_text() {
+        let res = simulate_secret_scan("hello world");
+        assert!(!res.detected);
+        assert!(res.kind.is_none());
+        assert!(res.masked_snippet.is_none());
+    }
+
+    #[test]
+    fn simulate_has_no_side_effects() {
+        let base = std::env::temp_dir().join(format!("hako-m17s-{}", std::process::id()));
+        let ws = base.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let before: Vec<_> = std::fs::read_dir(&ws).unwrap().collect();
+        let _ = simulate_path_access(&ws, &ws.join("note.txt"), SafetyPreset::WorkspaceOnly);
+        let _ = simulate_command("rm -rf /");
+        let _ = simulate_secret_scan("AKIA1234567890ABCDEF");
+        let after: Vec<_> = std::fs::read_dir(&ws).unwrap().collect();
+        assert_eq!(before.len(), after.len());
+        // no audit/budget files created
+        assert!(!ws.join(".hako-audit").exists());
+        assert!(!ws.join(".hako-budget.json").exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
