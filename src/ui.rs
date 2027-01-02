@@ -30,7 +30,9 @@ pub const BUDGET_STATE_FILE_NAME: &str = ".hako-budget.state";
 const INSPECTOR_ID: &str = "local-inspector";
 const DEFAULT_EXECUTOR_ID: &str = "workspace-executor";
 
-const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'";
+const HTML_CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
+const API_CONTENT_SECURITY_POLICY: &str =
+    "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 /// `BoardState` 構造体。
@@ -122,33 +124,40 @@ pub struct HttpResponse {
     pub headers: Vec<(&'static str, &'static str)>,
 }
 
+fn common_security_headers() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("Cache-Control", "no-store"),
+        ("X-Content-Type-Options", "nosniff"),
+        ("X-Frame-Options", "DENY"),
+        ("Referrer-Policy", "no-referrer"),
+        ("Cross-Origin-Resource-Policy", "same-origin"),
+        (
+            "Permissions-Policy",
+            "camera=(), microphone=(), geolocation=()",
+        ),
+    ]
+}
+
 impl HttpResponse {
     fn json(status: u16, body: String) -> Self {
+        let mut headers = common_security_headers();
+        headers.push(("Content-Security-Policy", API_CONTENT_SECURITY_POLICY));
         Self {
             status,
             content_type: "application/json; charset=utf-8",
             body,
-            headers: vec![
-                ("Cache-Control", "no-store"),
-                ("X-Content-Type-Options", "nosniff"),
-                ("X-Frame-Options", "DENY"),
-                ("Referrer-Policy", "no-referrer"),
-            ],
+            headers,
         }
     }
 
     fn html(body: String) -> Self {
+        let mut headers = common_security_headers();
+        headers.push(("Content-Security-Policy", HTML_CONTENT_SECURITY_POLICY));
         Self {
             status: 200,
             content_type: "text/html; charset=utf-8",
             body,
-            headers: vec![
-                ("Cache-Control", "no-store"),
-                ("X-Content-Type-Options", "nosniff"),
-                ("X-Frame-Options", "DENY"),
-                ("Referrer-Policy", "no-referrer"),
-                ("Content-Security-Policy", CONTENT_SECURITY_POLICY),
-            ],
+            headers,
         }
     }
 
@@ -395,6 +404,8 @@ body { font-family: system-ui, sans-serif; max-width: 840px; margin: 24px auto; 
     return requestJson("GET", "/api/state").then(function (state) {
       if (state && state.ok) {
         applyState(state);
+      } else {
+        showStatus((state && state.error) ? state.error : "状態を取得できませんでした。", true);
       }
     });
   }
@@ -2743,5 +2754,122 @@ mod tests {
             .iter()
             .any(|(n, v)| *n == "Cache-Control" && *v == "no-store"));
         assert!(headers.iter().any(|(n, _)| *n == "Content-Security-Policy"));
+    }
+
+    fn assert_security_headers(response: &HttpResponse, context: &str) {
+        let has = |name: &str, expected: &str| {
+            response
+                .headers
+                .iter()
+                .any(|(n, v)| n.eq_ignore_ascii_case(name) && *v == expected)
+        };
+        let has_name = |name: &str| {
+            response
+                .headers
+                .iter()
+                .any(|(n, _)| n.eq_ignore_ascii_case(name))
+        };
+        assert!(has("Cache-Control", "no-store"), "cache-control: {context}");
+        assert!(
+            has("X-Content-Type-Options", "nosniff"),
+            "nosniff: {context}"
+        );
+        assert!(has("Referrer-Policy", "no-referrer"), "referrer: {context}");
+        assert!(has("X-Frame-Options", "DENY"), "xfo: {context}");
+        assert!(has_name("Content-Security-Policy"), "csp: {context}");
+    }
+
+    #[test]
+    fn all_responses_include_security_headers_for_success_and_errors() {
+        let layout = UiTestLayout::new();
+        let state = new_shared_state(&layout.workspace());
+
+        let ok_html = handle_request(&local_request("GET", "/", ""), &state);
+        assert_eq!(ok_html.status, 200);
+        assert_security_headers(&ok_html, "html");
+
+        let ok_json = handle_request(&local_request("GET", "/api/state", ""), &state);
+        assert_eq!(ok_json.status, 200);
+        assert_security_headers(&ok_json, "state");
+
+        let not_found = handle_request(&local_request("GET", "/nope", ""), &state);
+        assert_eq!(not_found.status, 404);
+        assert_security_headers(&not_found, "404");
+        assert!(not_found.body.contains("\"ok\":false"));
+
+        let bad_method = handle_request(&local_request("PUT", "/api/state", ""), &state);
+        assert_eq!(bad_method.status, 405);
+        assert_security_headers(&bad_method, "405");
+
+        let mut foreign = local_request("POST", "/api/estop", "");
+        for (name, value) in &mut foreign.headers {
+            if name == "origin" {
+                *value = "http://evil.example".to_string();
+            }
+        }
+        let csrf = handle_request(&foreign, &state);
+        assert_eq!(csrf.status, 403);
+        assert_security_headers(&csrf, "csrf");
+
+        let bad_json = handle_request(&local_request("POST", "/api/preset", "{"), &state);
+        assert_eq!(bad_json.status, 400);
+        assert_security_headers(&bad_json, "bad-json");
+    }
+
+    #[test]
+    fn rejects_invalid_methods_for_each_api_route() {
+        let layout = UiTestLayout::new();
+        let state = new_shared_state(&layout.workspace());
+        let get_only = ["/api/state"];
+        for path in get_only {
+            let res = handle_request(&local_request("POST", path, "{}"), &state);
+            assert_eq!(res.status, 405, "path={path}");
+            assert!(res.body.contains("HTTP メソッドは使えません"));
+        }
+        let post_only = [
+            "/api/preset",
+            "/api/estop",
+            "/api/restore",
+            "/api/check-impact",
+            "/api/recovery",
+            "/api/inspect",
+        ];
+        for path in post_only {
+            let res = handle_request(&local_request("GET", path, ""), &state);
+            assert_eq!(res.status, 405, "path={path}");
+            assert!(res.body.contains("HTTP メソッドは使えません"));
+            assert_security_headers(&res, path);
+        }
+    }
+
+    #[test]
+    fn dashboard_escapes_untrusted_status_and_board_fields() {
+        let layout = UiTestLayout::new();
+        let mut state = AppState::new(&layout.workspace());
+        state.board.working = "<script>alert('x')</script>".to_string();
+        state.board.reviewing = "<img src=x onerror=alert(1)>".to_string();
+        state.board.waiting_user = "\" onload=bad".to_string();
+        state.last_inspector_summary = Some("<b>unsafe</b>\nline2".to_string());
+
+        let html = render_state_html(&state);
+        assert!(html.contains("&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt;"));
+        assert!(html.contains("&lt;img src=x onerror=alert(1)&gt;"));
+        assert!(html.contains("&lt;b&gt;unsafe&lt;/b&gt;"));
+        assert!(!html.contains("<script>alert('x')</script>"));
+        assert!(!html.contains("<img src=x onerror=alert(1)>"));
+        assert!(!html.contains("<b>unsafe</b>"));
+    }
+
+    #[test]
+    fn unknown_path_returns_404_without_leaking_state() {
+        let layout = UiTestLayout::new();
+        let state = new_shared_state(&layout.workspace());
+        for path in ["/missing", "/api/nope", "/../secret", "/index.html/"] {
+            let res = handle_request(&local_request("GET", path, ""), &state);
+            assert_eq!(res.status, 404, "path={path}");
+            assert!(res.body.contains("\"ok\":false"));
+            assert!(res.body.contains("ページが見つかりません"));
+            assert_security_headers(&res, path);
+        }
     }
 }
