@@ -23,6 +23,8 @@ pub mod escape_hatch;
 pub mod guard;
 /// 変更差分に対する安全検査レポート生成。
 pub mod inspector;
+/// ポリシー束の決定論的エクスポート・検証。
+pub mod policy_bundle;
 /// ガード・予算・監査・スナップショットを統合したコマンド実行。
 pub mod runner;
 /// 作業フォルダのスナップショット作成・差分・復元。
