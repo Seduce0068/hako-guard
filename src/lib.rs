@@ -6,4 +6,5 @@ pub mod guard;
 pub mod inspector;
 pub mod runner;
 pub mod snapshot;
+pub mod support;
 pub mod ui;
