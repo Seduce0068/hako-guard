@@ -1,5 +1,6 @@
 //! ガード・予算・監査・スナップショットを統合した実行オーケストレーション。
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -18,11 +19,16 @@ use crate::snapshot;
 /// `DEFAULT_TIMEOUT_SECS` 定数。
 pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
 /// `DEFAULT_MAX_OUTPUT_BYTES` 定数。
-pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 256 * 1024;
+pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 /// `DEFAULT_MAX_CHANGED_FILE_BYTES` 定数。
 pub const DEFAULT_MAX_CHANGED_FILE_BYTES: u64 = 1024 * 1024;
 /// `ESTOP_MARKER_FILE` 定数。
 pub const ESTOP_MARKER_FILE: &str = ".hako-estop";
+
+const DEFAULT_SAFE_ENV_KEYS: &[&str] = &[
+    "PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TMPDIR", "TMP", "TEMP", "USER",
+    "LOGNAME", "SHELL", "TZ", "PWD",
+];
 
 /// 既存仕様名との整合のための別名。
 pub type BudgetTracker = BudgetGuard;
@@ -79,6 +85,7 @@ pub struct RunRequest {
     pub max_output_bytes: usize,
     pub max_changed_file_bytes: u64,
     pub estimated_yen: u32,
+    pub allow_env: Vec<String>,
 }
 
 impl RunRequest {
@@ -92,6 +99,7 @@ impl RunRequest {
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
             max_changed_file_bytes: DEFAULT_MAX_CHANGED_FILE_BYTES,
             estimated_yen: 0,
+            allow_env: Vec::new(),
         }
     }
 
@@ -116,6 +124,16 @@ impl RunRequest {
     /// `with_estimated_yen` を処理する。
     pub fn with_estimated_yen(mut self, estimated_yen: u32) -> Self {
         self.estimated_yen = estimated_yen;
+        self
+    }
+
+    pub fn with_max_output_bytes(mut self, max_output_bytes: usize) -> Self {
+        self.max_output_bytes = max_output_bytes;
+        self
+    }
+
+    pub fn with_allow_env(mut self, allow_env: Vec<String>) -> Self {
+        self.allow_env = allow_env;
         self
     }
 }
@@ -145,6 +163,10 @@ pub struct RunReport {
     pub violations: Vec<String>,
     pub changed_files: Vec<String>,
     pub duration_ms: u128,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
+    pub allowed_env_keys: Vec<String>,
+    pub blocked_env_keys: Vec<String>,
 }
 
 impl RunReport {
@@ -163,6 +185,10 @@ impl RunReport {
             violations: Vec::new(),
             changed_files: Vec::new(),
             duration_ms: 0,
+            stdout_truncated: false,
+            stderr_truncated: false,
+            allowed_env_keys: Vec::new(),
+            blocked_env_keys: Vec::new(),
         }
     }
 
@@ -266,14 +292,17 @@ pub fn run_governed_with_estop(
         snapshot_record = Some(record);
     }
 
-    let execution = execute_with_timeout(request)?;
-    let masked_stdout = redact_diagnostic_log(&truncate_to_bytes(
-        &execution.stdout,
-        request.max_output_bytes,
+    let env_plan = build_env_plan(&request.allow_env);
+    let execution = execute_with_timeout(request, &env_plan)?;
+    let raw_stdout = execution.stdout.clone();
+    let raw_stderr = execution.stderr.clone();
+    let masked_stdout = redact_diagnostic_log(&apply_truncation_notice(
+        execution.stdout,
+        execution.stdout_truncated,
     ));
-    let masked_stderr = redact_diagnostic_log(&truncate_to_bytes(
-        &execution.stderr,
-        request.max_output_bytes,
+    let masked_stderr = redact_diagnostic_log(&apply_truncation_notice(
+        execution.stderr,
+        execution.stderr_truncated,
     ));
 
     let mut violations = Vec::new();
@@ -297,7 +326,7 @@ pub fn run_governed_with_estop(
         }
     } else {
         // ワークスペース未指定時は出力側の秘密漏えいのみを最低限チェックする。
-        let output_scan = format!("{}\n{}", execution.stdout, execution.stderr);
+        let output_scan = format!("{}\n{}", raw_stdout, raw_stderr);
         if let Some(kind) = detect_secret(&output_scan) {
             inspection_passed = false;
             violations.push(format!(
@@ -347,6 +376,10 @@ pub fn run_governed_with_estop(
         violations,
         changed_files,
         duration_ms: started.elapsed().as_millis(),
+        stdout_truncated: execution.stdout_truncated,
+        stderr_truncated: execution.stderr_truncated,
+        allowed_env_keys: env_plan.allowed_keys,
+        blocked_env_keys: env_plan.blocked_keys,
     })
 }
 struct ExecutionOutput {
@@ -354,9 +387,61 @@ struct ExecutionOutput {
     stdout: String,
     stderr: String,
     timed_out: bool,
+    stdout_truncated: bool,
+    stderr_truncated: bool,
 }
 
-fn execute_with_timeout(request: &RunRequest) -> Result<ExecutionOutput, RunError> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EnvPlan {
+    allowed_keys: Vec<String>,
+    blocked_keys: Vec<String>,
+    vars: Vec<(String, String)>,
+}
+
+fn normalize_env_key(key: &str) -> String {
+    key.trim().to_string()
+}
+
+fn is_default_safe_env_key(key: &str) -> bool {
+    DEFAULT_SAFE_ENV_KEYS
+        .iter()
+        .any(|k| k.eq_ignore_ascii_case(key))
+}
+
+fn build_env_plan(explicit_allow: &[String]) -> EnvPlan {
+    let explicit: BTreeSet<String> = explicit_allow
+        .iter()
+        .map(|k| normalize_env_key(k))
+        .filter(|k| !k.is_empty())
+        .collect();
+    let mut allowed_keys: BTreeSet<String> = BTreeSet::new();
+    let mut blocked_keys: BTreeSet<String> = BTreeSet::new();
+    let mut vars: Vec<(String, String)> = Vec::new();
+    for (key, value) in std::env::vars() {
+        let key_norm = normalize_env_key(&key);
+        if key_norm.is_empty() {
+            continue;
+        }
+        let explicitly_allowed = explicit.iter().any(|k| k.eq_ignore_ascii_case(&key_norm));
+        let allowed = explicitly_allowed || is_default_safe_env_key(&key_norm);
+        if allowed {
+            allowed_keys.insert(key_norm.clone());
+            vars.push((key_norm, value));
+        } else {
+            blocked_keys.insert(key_norm);
+        }
+    }
+    EnvPlan {
+        allowed_keys: allowed_keys.into_iter().collect(),
+        blocked_keys: blocked_keys.into_iter().collect(),
+        vars,
+    }
+}
+
+fn execute_with_timeout(
+    request: &RunRequest,
+    env_plan: &EnvPlan,
+) -> Result<ExecutionOutput, RunError> {
     let program = &request.command[0];
     let args = &request.command[1..];
     let mut command = Command::new(program);
@@ -364,6 +449,10 @@ fn execute_with_timeout(request: &RunRequest) -> Result<ExecutionOutput, RunErro
     command.stdin(Stdio::null());
     command.stdout(Stdio::piped());
     command.stderr(Stdio::piped());
+    command.env_clear();
+    for (k, v) in &env_plan.vars {
+        command.env(k, v);
+    }
     if let Some(workspace) = request.workspace.as_ref() {
         command.current_dir(workspace);
     }
@@ -373,8 +462,14 @@ fn execute_with_timeout(request: &RunRequest) -> Result<ExecutionOutput, RunErro
     }
 
     let mut child = command.spawn()?;
-    let stdout_handle = child.stdout.take().map(spawn_reader);
-    let stderr_handle = child.stderr.take().map(spawn_reader);
+    let stdout_handle = child
+        .stdout
+        .take()
+        .map(|r| spawn_reader(r, request.max_output_bytes));
+    let stderr_handle = child
+        .stderr
+        .take()
+        .map(|r| spawn_reader(r, request.max_output_bytes));
 
     let deadline = Instant::now() + request.timeout;
     let mut timed_out = false;
@@ -392,14 +487,16 @@ fn execute_with_timeout(request: &RunRequest) -> Result<ExecutionOutput, RunErro
         thread::sleep(Duration::from_millis(20));
     };
 
-    let stdout_bytes = join_reader(stdout_handle)?;
-    let stderr_bytes = join_reader(stderr_handle)?;
+    let (stdout_bytes, stdout_truncated) = join_reader(stdout_handle)?;
+    let (stderr_bytes, stderr_truncated) = join_reader(stderr_handle)?;
 
     Ok(ExecutionOutput {
         status,
         stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
         stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
         timed_out,
+        stdout_truncated,
+        stderr_truncated,
     })
 }
 
@@ -415,22 +512,41 @@ fn kill_child_tree(child: &mut std::process::Child) {
     }
 }
 
-fn spawn_reader<R>(mut reader: R) -> thread::JoinHandle<io::Result<Vec<u8>>>
+type ReaderResult = io::Result<(Vec<u8>, bool)>;
+
+fn spawn_reader<R>(mut reader: R, max_bytes: usize) -> thread::JoinHandle<ReaderResult>
 where
     R: Read + Send + 'static,
 {
     thread::spawn(move || {
         let mut buf = Vec::new();
-        reader.read_to_end(&mut buf)?;
-        Ok(buf)
+        let mut chunk = [0u8; 8192];
+        let mut truncated = false;
+        loop {
+            let n = reader.read(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            if buf.len() < max_bytes {
+                let remaining = max_bytes - buf.len();
+                let take = remaining.min(n);
+                buf.extend_from_slice(&chunk[..take]);
+                if take < n {
+                    truncated = true;
+                }
+            } else {
+                truncated = true;
+            }
+        }
+        Ok((buf, truncated))
     })
 }
 
 fn join_reader(
-    handle: Option<thread::JoinHandle<io::Result<Vec<u8>>>>,
-) -> Result<Vec<u8>, RunError> {
+    handle: Option<thread::JoinHandle<ReaderResult>>,
+) -> Result<(Vec<u8>, bool), RunError> {
     let Some(handle) = handle else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     };
     match handle.join() {
         Ok(result) => Ok(result?),
@@ -440,16 +556,15 @@ fn join_reader(
     }
 }
 
-fn truncate_to_bytes(input: &str, max_bytes: usize) -> String {
-    if input.len() <= max_bytes {
-        return input.to_string();
+fn apply_truncation_notice(text: String, truncated: bool) -> String {
+    if !truncated {
+        return text;
     }
-    let mut end = max_bytes;
-    while end > 0 && !input.is_char_boundary(end) {
-        end -= 1;
+    let mut out = text;
+    if !out.ends_with('\n') {
+        out.push('\n');
     }
-    let mut out = input[..end].to_string();
-    out.push_str("\n...[truncated]...");
+    out.push_str("...[truncated]...");
     out
 }
 
