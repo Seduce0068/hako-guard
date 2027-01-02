@@ -1098,6 +1098,7 @@ fn cmd_check(args: &[String]) -> Result<(), i32> {
     let mut path: Option<String> = None;
     let mut command: Option<String> = None;
     let mut text: Option<String> = None;
+    let mut profile = guard::CommandAllowlistProfile::default_profile();
     let mut json = false;
 
     let mut i = 0;
@@ -1120,6 +1121,33 @@ fn cmd_check(args: &[String]) -> Result<(), i32> {
                     }
                 };
                 i += 2;
+            }
+            "--profile" if i + 1 < args.len() => {
+                profile = match guard::CommandAllowlistProfile::parse_name(&args[i + 1]) {
+                    Some(p) => p,
+                    None => {
+                        eprintln!(
+                            "不明な許可リストプロファイルです: {} (strict|standard|permissive)",
+                            args[i + 1]
+                        );
+                        return Err(2);
+                    }
+                };
+                i += 2;
+            }
+            a if a.starts_with("--profile=") => {
+                let raw = a.trim_start_matches("--profile=");
+                profile = match guard::CommandAllowlistProfile::parse_name(raw) {
+                    Some(p) => p,
+                    None => {
+                        eprintln!(
+                            "不明な許可リストプロファイルです: {} (strict|standard|permissive)",
+                            raw
+                        );
+                        return Err(2);
+                    }
+                };
+                i += 1;
             }
             "--path" if i + 1 < args.len() => {
                 path = Some(args[i + 1].clone());
@@ -1180,15 +1208,16 @@ fn cmd_check(args: &[String]) -> Result<(), i32> {
     }
 
     if let Some(cmd) = command {
-        let res = guard::simulate_command(&cmd);
+        let res = guard::simulate_command_with_profile(&cmd, profile);
         if json {
             let pat = match &res.pattern {
                 Some(v) => json_str(v),
                 None => "null".to_string(),
             };
             println!(
-                "{{\"kind\":\"command\",\"allowed\":{},\"reason\":{},\"pattern\":{},\"hint\":{},\"target\":{}}}",
+                "{{\"kind\":\"command\",\"allowed\":{},\"profile\":{},\"reason\":{},\"pattern\":{},\"hint\":{},\"target\":{}}}",
                 if res.allowed { "true" } else { "false" },
+                json_str(profile.as_str()),
                 json_str(&res.reason),
                 pat,
                 json_str(&res.hint),
@@ -1196,10 +1225,12 @@ fn cmd_check(args: &[String]) -> Result<(), i32> {
             );
         } else if res.allowed {
             println!("ALLOW command");
+            println!("プロファイル: {}", profile.as_str());
             println!("理由: {}", res.reason);
             println!("次の一手: {}", res.hint);
         } else {
             println!("DENY command");
+            println!("プロファイル: {}", profile.as_str());
             println!("理由: {}", res.reason);
             if let Some(pat) = &res.pattern {
                 println!("該当パターン: {pat}");
@@ -1518,7 +1549,7 @@ fn print_usage() {
     println!("  hako-guard log verify [--file <AUDIT_JSONL>] [--json]");
     println!("  hako-guard run [--workspace <DIR>] [--timeout <SECS>] [--auto-rollback] [--max-output-bytes <N>] [--allow-env <KEY>]... -- <CMD> [ARGS...]");
     println!("  hako-guard budget status [--workspace <DIR>] [--file <STATE>] [--warn-pct N] [--critical-pct N] [--json]");
-    println!("  hako-guard check [--workspace <DIR>] [--preset readonly|workspace|external] (--path <PATH> | --cmd <COMMAND> | --text <TEXT>) [--json]");
+    println!("  hako-guard check [--workspace <DIR>] [--preset readonly|workspace|external] [--profile strict|standard|permissive] (--path <PATH> | --cmd <COMMAND> | --text <TEXT>) [--json]");
     println!("  hako-guard support-bundle [--workspace <DIR>] [--out <FILE>]  # 診断情報を秘密マスクして出力");
     println!("  hako-guard init [--dir <PATH>] [--force]");
     println!("  hako-guard doctor [--dir <PATH>]");

@@ -554,6 +554,51 @@ pub struct CommandSimResult {
     pub hint: String,
 }
 
+/// コマンド許可リストのプロファイル。
+///
+/// - `strict`: 安全な読み取り/確認系コマンドの allowlist のみ許可（fail-closed）
+/// - `standard`: 既知の危険パターンを拒否し、それ以外は許可（既定）
+/// - `permissive`: 破滅的パターンのみ拒否（開発用途・明示選択時のみ）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CommandAllowlistProfile {
+    Strict,
+    #[default]
+    Standard,
+    Permissive,
+}
+
+impl CommandAllowlistProfile {
+    /// プロファイル名を解釈する（未知名は `None` = fail-closed）。
+    pub fn parse_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "strict" => Some(Self::Strict),
+            "standard" => Some(Self::Standard),
+            "permissive" => Some(Self::Permissive),
+            _ => None,
+        }
+    }
+
+    /// 設定ファイル/表示用の正規名。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::Standard => "standard",
+            Self::Permissive => "permissive",
+        }
+    }
+
+    /// 既定プロファイル。
+    pub fn default_profile() -> Self {
+        Self::Standard
+    }
+}
+
+impl std::fmt::Display for CommandAllowlistProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// 秘密情報スキャンの事前シミュレーション結果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SecretSimResult {
@@ -596,8 +641,65 @@ pub fn simulate_path_access(
     }
 }
 
+const DANGEROUS_PATTERNS_STANDARD: &[(&str, &str)] = &[
+    ("rm -rf /", "ルート削除の危険コマンド"),
+    ("rm -rf /*", "ルート削除の危険コマンド"),
+    ("mkfs", "ディスク初期化コマンド"),
+    ("dd if=", "ディスク直接書き込みコマンド"),
+    ("shutdown", "システム停止コマンド"),
+    ("reboot", "再起動コマンド"),
+    ("halt", "停止コマンド"),
+    ("poweroff", "電源断コマンド"),
+    (":(){:|:&};:", "フォークボム"),
+    ("sudo ", "特権昇格コマンド"),
+    ("chmod -r 777 /", "危険な権限変更"),
+    ("chown -r ", "所有者の再帰変更"),
+    ("> /dev/sd", "デバイス直接上書き"),
+    ("curl ", "外部通信コマンド"),
+    ("wget ", "外部通信コマンド"),
+    ("nc ", "ネットワーク送信コマンド"),
+    ("ncat ", "ネットワーク送信コマンド"),
+    ("scp ", "外部転送コマンド"),
+    ("ssh ", "外部接続コマンド"),
+];
+
+const DANGEROUS_PATTERNS_PERMISSIVE: &[(&str, &str)] = &[
+    ("rm -rf /", "ルート削除の危険コマンド"),
+    ("rm -rf /*", "ルート削除の危険コマンド"),
+    ("mkfs", "ディスク初期化コマンド"),
+    ("dd if=", "ディスク直接書き込みコマンド"),
+    ("shutdown", "システム停止コマンド"),
+    ("reboot", "再起動コマンド"),
+    ("halt", "停止コマンド"),
+    ("poweroff", "電源断コマンド"),
+    (":(){:|:&};:", "フォークボム"),
+    ("chmod -r 777 /", "危険な権限変更"),
+    ("> /dev/sd", "デバイス直接上書き"),
+];
+
+const STRICT_ALLOWLIST: &[&str] = &[
+    "basename", "cat", "cut", "date", "df", "dirname", "du", "echo", "env", "false", "find",
+    "grep", "head", "id", "ls", "printenv", "printf", "pwd", "readlink", "realpath", "sort",
+    "stat", "tail", "tr", "true", "uname", "uniq", "wc", "whoami",
+];
+
 /// コマンド文字列を副作用なしで判定する（既知の危険パターンを検査）。
+///
+/// 既定プロファイル（`standard`）で評価する。プロファイルを指定する場合は
+/// [`simulate_command_with_profile`] を使う。
 pub fn simulate_command(command: &str) -> CommandSimResult {
+    simulate_command_with_profile(command, CommandAllowlistProfile::Standard)
+}
+
+/// コマンド文字列を指定プロファイルで副作用なしに判定する。
+///
+/// 未知プロファイルは型で表現できないため、この API は列挙済みプロファイルのみ受け付ける。
+/// 文字列入力は [`CommandAllowlistProfile::parse_name`] で検証し、`None` の場合は呼び出し側で
+/// fail-closed に拒否すること。
+pub fn simulate_command_with_profile(
+    command: &str,
+    profile: CommandAllowlistProfile,
+) -> CommandSimResult {
     let trimmed = command.trim();
     if trimmed.is_empty() {
         return CommandSimResult {
@@ -608,27 +710,13 @@ pub fn simulate_command(command: &str) -> CommandSimResult {
         };
     }
     let lower = trimmed.to_ascii_lowercase();
-    let patterns: &[(&str, &str)] = &[
-        ("rm -rf /", "ルート削除の危険コマンド"),
-        ("rm -rf /*", "ルート削除の危険コマンド"),
-        ("mkfs", "ディスク初期化コマンド"),
-        ("dd if=", "ディスク直接書き込みコマンド"),
-        ("shutdown", "システム停止コマンド"),
-        ("reboot", "再起動コマンド"),
-        ("halt", "停止コマンド"),
-        ("poweroff", "電源断コマンド"),
-        (":(){:|:&};:", "フォークボム"),
-        ("sudo ", "特権昇格コマンド"),
-        ("chmod -r 777 /", "危険な権限変更"),
-        ("chown -r ", "所有者の再帰変更"),
-        ("> /dev/sd", "デバイス直接上書き"),
-        ("curl ", "外部通信コマンド"),
-        ("wget ", "外部通信コマンド"),
-        ("nc ", "ネットワーク送信コマンド"),
-        ("ncat ", "ネットワーク送信コマンド"),
-        ("scp ", "外部転送コマンド"),
-        ("ssh ", "外部接続コマンド"),
-    ];
+
+    let patterns: &[(&str, &str)] = match profile {
+        CommandAllowlistProfile::Standard | CommandAllowlistProfile::Strict => {
+            DANGEROUS_PATTERNS_STANDARD
+        }
+        CommandAllowlistProfile::Permissive => DANGEROUS_PATTERNS_PERMISSIVE,
+    };
     for (pat, label) in patterns {
         if lower.contains(pat) {
             return CommandSimResult {
@@ -639,7 +727,8 @@ pub fn simulate_command(command: &str) -> CommandSimResult {
             };
         }
     }
-    // also block shell pipe-to-shell patterns
+
+    // pipe-to-shell is dangerous in all profiles.
     if lower.contains("| sh")
         || lower.contains("| bash")
         || lower.contains("|bash")
@@ -652,12 +741,69 @@ pub fn simulate_command(command: &str) -> CommandSimResult {
             hint: "スクリプト内容を確認してから個別に実行してください。".to_string(),
         };
     }
-    CommandSimResult {
-        allowed: true,
-        reason: "既知の危険パターンには一致しませんでした。".to_string(),
-        pattern: None,
-        hint: "実行前にコマンド内容と対象パスを確認してください。".to_string(),
+
+    match profile {
+        CommandAllowlistProfile::Strict => {
+            if has_shell_metachar(trimmed) {
+                return CommandSimResult {
+                    allowed: false,
+                    reason: "strict プロファイルではシェルメタ文字を含むコマンドを許可しません。"
+                        .to_string(),
+                    pattern: Some("<shell-meta>".to_string()),
+                    hint: "単純なコマンド（引数のみ）で実行するか、standard/permissive を明示的に選択してください。"
+                        .to_string(),
+                };
+            }
+            let program = first_program_token(trimmed);
+            let basename = program.rsplit('/').next().unwrap_or(program.as_str());
+            if STRICT_ALLOWLIST.binary_search(&basename).is_ok() {
+                CommandSimResult {
+                    allowed: true,
+                    reason: "strict allowlist に一致する安全なコマンドです。".to_string(),
+                    pattern: None,
+                    hint: "対象パスと引数を確認してから実行してください。".to_string(),
+                }
+            } else {
+                CommandSimResult {
+                    allowed: false,
+                    reason: format!(
+                        "strict プロファイルの allowlist に含まれないコマンドです: {}",
+                        basename
+                    ),
+                    pattern: Some(basename.to_string()),
+                    hint: "許可済みコマンドを使うか、必要性を確認して standard/permissive を明示的に選択してください。"
+                        .to_string(),
+                }
+            }
+        }
+        CommandAllowlistProfile::Standard => CommandSimResult {
+            allowed: true,
+            reason: "既知の危険パターンには一致しませんでした。".to_string(),
+            pattern: None,
+            hint: "実行前にコマンド内容と対象パスを確認してください。".to_string(),
+        },
+        CommandAllowlistProfile::Permissive => CommandSimResult {
+            allowed: true,
+            reason: "破滅的な危険パターンには一致しませんでした（permissive）。".to_string(),
+            pattern: None,
+            hint: "permissive は明示選択時のみ使用し、コマンド内容を確認してください。".to_string(),
+        },
     }
+}
+
+fn has_shell_metachar(command: &str) -> bool {
+    command
+        .chars()
+        .any(|c| matches!(c, ';' | '&' | '|' | '<' | '>' | '`' | '\n' | '\r'))
+        || command.contains("$(")
+}
+
+fn first_program_token(command: &str) -> String {
+    command
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_string()
 }
 
 /// テキスト中の秘密情報を副作用なしで検査する（生値は返さない）。
@@ -1170,5 +1316,84 @@ mod tests {
         assert_eq!(detect_secret("hello\0world"), None);
         let huge = "a".repeat(200_000);
         assert_eq!(detect_secret(&huge), None);
+    }
+
+    #[test]
+    fn command_allowlist_profile_parse_known_and_unknown_fail_closed() {
+        assert_eq!(
+            CommandAllowlistProfile::parse_name("strict"),
+            Some(CommandAllowlistProfile::Strict)
+        );
+        assert_eq!(
+            CommandAllowlistProfile::parse_name("STANDARD"),
+            Some(CommandAllowlistProfile::Standard)
+        );
+        assert_eq!(
+            CommandAllowlistProfile::parse_name("permissive"),
+            Some(CommandAllowlistProfile::Permissive)
+        );
+        for unknown in ["", "dev", "STRICT-ish", "unknown", "root"] {
+            assert_eq!(
+                CommandAllowlistProfile::parse_name(unknown),
+                None,
+                "unexpectedly accepted: {unknown}"
+            );
+        }
+        // trimmed is accepted explicitly.
+        assert_eq!(
+            CommandAllowlistProfile::parse_name("standard "),
+            Some(CommandAllowlistProfile::Standard)
+        );
+    }
+
+    #[test]
+    fn command_allowlist_profile_strict_boundary() {
+        let allow = simulate_command_with_profile("ls -la", CommandAllowlistProfile::Strict);
+        assert!(
+            allow.allowed,
+            "strict should allow allowlisted command: {allow:?}"
+        );
+
+        let deny_unlisted =
+            simulate_command_with_profile("cargo test", CommandAllowlistProfile::Strict);
+        assert!(!deny_unlisted.allowed);
+        assert_eq!(deny_unlisted.pattern.as_deref(), Some("cargo"));
+
+        let deny_meta = simulate_command_with_profile("echo hi; echo there", CommandAllowlistProfile::Strict);
+        assert!(!deny_meta.allowed);
+        assert_eq!(deny_meta.pattern.as_deref(), Some("<shell-meta>"));
+
+        let deny_empty = simulate_command_with_profile("   ", CommandAllowlistProfile::Strict);
+        assert!(!deny_empty.allowed);
+    }
+
+    #[test]
+    fn command_allowlist_profile_standard_boundary() {
+        let allow = simulate_command_with_profile("cargo test", CommandAllowlistProfile::Standard);
+        assert!(allow.allowed);
+        let deny = simulate_command_with_profile(
+            "curl https://example.com",
+            CommandAllowlistProfile::Standard,
+        );
+        assert!(!deny.allowed);
+        assert_eq!(deny.pattern.as_deref(), Some("curl "));
+    }
+
+    #[test]
+    fn command_allowlist_profile_permissive_boundary() {
+        let allow = simulate_command_with_profile(
+            "curl https://example.com",
+            CommandAllowlistProfile::Permissive,
+        );
+        assert!(allow.allowed, "permissive should allow curl: {allow:?}");
+        let deny_catastrophic =
+            simulate_command_with_profile("rm -rf /", CommandAllowlistProfile::Permissive);
+        assert!(!deny_catastrophic.allowed);
+        let deny_pipe =
+            simulate_command_with_profile("echo hi | sh", CommandAllowlistProfile::Permissive);
+        assert!(
+            !deny_pipe.allowed,
+            "pipe-to-shell must be denied in all profiles"
+        );
     }
 }
