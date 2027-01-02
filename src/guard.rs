@@ -1,50 +1,73 @@
+//! Fail-Closed のポリシー評価と作業フォルダ境界チェック。
+
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
+/// 安全プリセット（許可する操作の範囲）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SafetyPreset {
-    /// 読む・整理するだけ（書き込み・削除・外部通信をすべて遮断）
+    /// 読む・整理するだけ（書き込み・削除・外部通信をすべて遮断）。
     ReadOnly,
-    /// 隔離フォルダ内での作成・編集のみ許可（推奨）
+    /// 隔離フォルダ内での作成・編集のみ許可（推奨）。
     WorkspaceOnly,
-    /// 隔離フォルダ内＋明示的な確認付きで外部送信を許可
+    /// 隔離フォルダ内＋明示的な確認付きで外部送信を許可。
     ExternalWithConfirm,
 }
 
+/// ガードが評価する操作種別。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActionKind {
-    ReadFile {
-        path: PathBuf,
-    },
+    /// ファイル読み取り。
+    ReadFile { path: PathBuf },
+    /// ファイル書き込み。
     WriteFile {
         path: PathBuf,
+        /// 書き込む内容（秘密情報検査対象）。
         content: String,
     },
-    DeletePath {
-        path: PathBuf,
-    },
+    /// パス削除（直接削除は拒否対象）。
+    DeletePath { path: PathBuf },
+    /// 外部送信。
     ExternalSend {
+        /// 送信先の識別子。
         destination: String,
+        /// 送信内容（秘密情報検査対象）。
         payload: String,
     },
 }
 
+/// ポリシー評価の判定結果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GuardDecision {
+    /// 許可。
     Allow,
-    NeedsConfirmation { impact: ImpactSummary },
-    Deny { reason: String },
+    /// ユーザー確認が必要（影響サマリ付き）。
+    NeedsConfirmation {
+        /// 想定される影響。
+        impact: ImpactSummary,
+    },
+    /// 拒否（理由付き）。
+    Deny {
+        /// 拒否理由（ユーザー向け）。
+        reason: String,
+    },
 }
 
+/// 確認が必要な操作の影響サマリ。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImpactSummary {
+    /// 影響を受けるファイル数。
     pub files_affected: usize,
+    /// 外部へデータを送るか。
     pub sends_data_outside: bool,
+    /// 操作が可逆か。
     pub reversible: bool,
+    /// ユーザー向けの平易な説明。
     pub plain_message: String,
 }
 
+/// 作業フォルダ境界と安全プリセットに基づくポリシー評価器。
 #[derive(Debug, Clone)]
 pub struct PolicyGuard {
     workspace_root: PathBuf,
@@ -53,6 +76,7 @@ pub struct PolicyGuard {
 }
 
 impl PolicyGuard {
+    /// 新しいガードを作成する。
     pub fn new(workspace_root: impl Into<PathBuf>, preset: SafetyPreset) -> Self {
         Self {
             workspace_root: normalize_lexical(&workspace_root.into()),
@@ -61,31 +85,37 @@ impl PolicyGuard {
         }
     }
 
+    /// 正規化済みの作業フォルダルートを返す。
     pub fn workspace_root(&self) -> &Path {
         &self.workspace_root
     }
 
+    /// 現在の安全プリセットを返す。
     pub fn preset(&self) -> SafetyPreset {
         self.preset
     }
 
+    /// 安全プリセットを変更する。
     pub fn set_preset(&mut self, preset: SafetyPreset) {
         self.preset = preset;
     }
 
+    /// 緊急停止を有効化する。
     pub fn trigger_estop(&mut self) {
         self.estop_active = true;
     }
 
+    /// 緊急停止を解除する。
     pub fn clear_estop(&mut self) {
         self.estop_active = false;
     }
 
+    /// 緊急停止が有効かを返す。
     pub fn is_estop_active(&self) -> bool {
         self.estop_active
     }
 
-    /// Fail-Closed の最小 4 項目ゲートを評価する。
+    /// Fail-Closed の最小 4 項目ゲート（境界・モード・機密・確認）を評価する。
     pub fn evaluate(&self, action: &ActionKind) -> GuardDecision {
         if self.estop_active {
             return GuardDecision::Deny {
@@ -165,7 +195,7 @@ impl PolicyGuard {
         }
     }
 
-    /// パスの境界を Fail-Closed で判定する。異常入力・symlink 脱出・解決不能はすべて false。
+    /// パスが作業フォルダ内かを Fail-Closed で判定する（異常入力・symlink 脱出・解決不能は false）。
     pub fn is_inside_workspace(&self, candidate: &Path) -> bool {
         if validate_path_boundary(candidate).is_err() {
             return false;
@@ -180,6 +210,7 @@ impl PolicyGuard {
     }
 }
 
+/// `.` / `..` を字句的に正規化したパスを返す（ファイルシステムへアクセスしない）。
 pub fn normalize_lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
@@ -281,6 +312,7 @@ fn resolve_within_filesystem(canonical_root: &Path, candidate: &Path) -> Option<
     Some(resolved)
 }
 
+/// テキスト中の代表的な秘密情報パターンを検出し、種類ラベルを返す。
 pub fn detect_secret(text: &str) -> Option<&'static str> {
     if contains_pem_private_key(text) {
         return Some("秘密鍵");
@@ -1121,5 +1153,22 @@ mod tests {
         assert!(!ws.join(".hako-audit").exists());
         assert!(!ws.join(".hako-budget.json").exists());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn boundary_empty_nul_and_control_paths_are_rejected() {
+        let guard = PolicyGuard::new("/tmp/hako-guard-boundary", SafetyPreset::WorkspaceOnly);
+        let empty = PathBuf::from("");
+        let nul = PathBuf::from("a\0b");
+        let ctrl = PathBuf::from("bad\nname.txt");
+        assert!(!guard.is_inside_workspace(&empty));
+        assert!(!guard.is_inside_workspace(&nul));
+        assert!(!guard.is_inside_workspace(&ctrl));
+
+        // detect_secret must not panic on empty/long/NUL-containing input
+        assert_eq!(detect_secret(""), None);
+        assert_eq!(detect_secret("hello\0world"), None);
+        let huge = "a".repeat(200_000);
+        assert_eq!(detect_secret(&huge), None);
     }
 }
