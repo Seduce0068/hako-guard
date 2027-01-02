@@ -62,6 +62,16 @@ fn main() {
             match sub {
                 Some("diff") => cmd_snapshot_diff(&args[3..]),
                 Some("restore") => cmd_snapshot_restore(&args[3..]),
+                Some("verify") => {
+                    if let Err(code) = cmd_snapshot_verify(&args[3..]) {
+                        process::exit(code);
+                    }
+                }
+                Some("prune") => {
+                    if let Err(code) = cmd_snapshot_prune(&args[3..]) {
+                        process::exit(code);
+                    }
+                }
                 _ => {
                     let ws = PathBuf::from(sub.unwrap_or("./demo-box"));
                     let snap_root = ws.join(".hako-snapshots");
@@ -245,6 +255,16 @@ fn main() {
         }
         "check" => {
             if let Err(code) = cmd_check(&args[2..]) {
+                process::exit(code);
+            }
+        }
+        "verify" => {
+            if let Err(code) = cmd_snapshot_verify(&args[2..]) {
+                process::exit(code);
+            }
+        }
+        "prune" => {
+            if let Err(code) = cmd_snapshot_prune(&args[2..]) {
                 process::exit(code);
             }
         }
@@ -1159,6 +1179,164 @@ fn json_str(s: &str) -> String {
     out
 }
 
+fn cmd_snapshot_verify(args: &[String]) -> Result<(), i32> {
+    let mut workspace = PathBuf::from("./demo-box");
+    let mut target: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--workspace" if i + 1 < args.len() => {
+                workspace = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            other => {
+                if target.is_none() {
+                    target = Some(other.to_string());
+                }
+                i += 1;
+            }
+        }
+    }
+    let snap_root = resolve_snapshot_root(&workspace);
+    let targets: Vec<PathBuf> = if let Some(t) = target {
+        let p = PathBuf::from(&t);
+        if p.exists() {
+            vec![p]
+        } else {
+            vec![snap_root.join(t)]
+        }
+    } else {
+        match snapshot::list_snapshots(&snap_root) {
+            Ok(list) => list.into_iter().map(|r| r.path).collect(),
+            Err(err) => {
+                eprintln!("スナップショット一覧の取得に失敗しました: {}", err);
+                return Err(1);
+            }
+        }
+    };
+    if targets.is_empty() {
+        println!("検証対象のスナップショットはありません。");
+        return Ok(());
+    }
+    let mut any_bad = false;
+    for dir in targets {
+        match snapshot::verify_snapshot(&dir) {
+            Ok(report) => {
+                if report.legacy {
+                    println!("{}: LEGACY (manifestなし / 未検証)", report.snapshot_id);
+                } else if report.ok {
+                    println!("{}: OK", report.snapshot_id);
+                } else {
+                    any_bad = true;
+                    println!(
+                        "{}: NG ({} issues)",
+                        report.snapshot_id,
+                        report.issues.len()
+                    );
+                    for issue in &report.issues {
+                        println!("  - {} {} {}", issue.kind, issue.path, issue.detail);
+                    }
+                }
+            }
+            Err(err) => {
+                any_bad = true;
+                eprintln!("{}: 検証エラー: {}", dir.display(), err);
+            }
+        }
+    }
+    if any_bad {
+        Err(2)
+    } else {
+        Ok(())
+    }
+}
+
+fn cmd_snapshot_prune(args: &[String]) -> Result<(), i32> {
+    let mut workspace = PathBuf::from("./demo-box");
+    let mut max_bytes: Option<u64> = None;
+    let mut keep_min: usize = 1;
+    let mut dry_run = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--workspace" if i + 1 < args.len() => {
+                workspace = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--max-bytes" if i + 1 < args.len() => {
+                max_bytes = Some(args[i + 1].parse::<u64>().map_err(|_| {
+                    eprintln!("--max-bytes にはバイト数（整数）を指定してください。");
+                    2
+                })?);
+                i += 2;
+            }
+            "--keep-min" if i + 1 < args.len() => {
+                keep_min = args[i + 1].parse::<usize>().map_err(|_| {
+                    eprintln!("--keep-min には整数を指定してください。");
+                    2
+                })?;
+                i += 2;
+            }
+            "--dry-run" => {
+                dry_run = true;
+                i += 1;
+            }
+            other => {
+                // allow positional workspace/root for convenience
+                if !other.starts_with("--")
+                    && workspace.as_path() == std::path::Path::new("./demo-box")
+                {
+                    workspace = PathBuf::from(other);
+                } else {
+                    eprintln!("不明な引数です: {other}");
+                    return Err(2);
+                }
+                i += 1;
+            }
+        }
+    }
+    let max_bytes = match max_bytes {
+        Some(v) => v,
+        None => {
+            eprintln!("--max-bytes を指定してください。");
+            return Err(2);
+        }
+    };
+    let snap_root = resolve_snapshot_root(&workspace);
+    match snapshot::prune_snapshots_by_bytes(&snap_root, max_bytes, keep_min, dry_run) {
+        Ok(report) => {
+            if dry_run {
+                println!(
+                    "ドライラン: 削除対象 {} 件 / 解放見込み {} bytes",
+                    report.removed_ids.len(),
+                    report.freed_bytes
+                );
+            } else {
+                println!(
+                    "プルーニング完了: 削除 {} 件 / 解放 {} bytes",
+                    report.removed_ids.len(),
+                    report.freed_bytes
+                );
+            }
+            println!(
+                "before={} bytes after={} bytes",
+                report.total_bytes_before, report.total_bytes_after
+            );
+            for id in &report.removed_ids {
+                println!("  remove: {}", id);
+            }
+            for id in &report.kept_ids {
+                println!("  keep:   {}", id);
+            }
+            Ok(())
+        }
+        Err(err) => {
+            eprintln!("プルーニングに失敗しました: {}", err);
+            Err(1)
+        }
+    }
+}
+
 fn print_usage() {
     let _lang = env::var("HAKO_GUARD_LANG").unwrap_or_else(|_| "ja".to_string());
     println!("hako-guard — 非エンジニア向けローカル外部ガバナー (MVP)");
@@ -1175,6 +1353,10 @@ fn print_usage() {
         "  hako-guard snapshot diff <SNAPSHOT_ID_OR_DIR> --workspace <DIR> --file <REL_PATH> [...]"
     );
     println!("  hako-guard snapshot restore <SNAPSHOT_ID_OR_DIR> --workspace <DIR> --file <REL_PATH> [...] [--dry-run]");
+    println!("  hako-guard snapshot verify [<SNAPSHOT_ID_OR_DIR>] [--workspace <DIR>]");
+    println!(
+        "  hako-guard snapshot prune [<WORKSPACE_DIR>] --max-bytes <N> [--keep-min N] [--dry-run]"
+    );
     println!("  hako-guard log [--limit N] [--file <AUDIT_JSONL>]");
     println!("  hako-guard run [--workspace <DIR>] [--timeout <SECS>] [--auto-rollback] -- <CMD> [ARGS...]");
     println!("  hako-guard check [--workspace <DIR>] [--preset readonly|workspace|external] (--path <PATH> | --cmd <COMMAND> | --text <TEXT>) [--json]");
