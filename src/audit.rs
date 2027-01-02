@@ -26,6 +26,8 @@ pub struct AuditEvent {
     pub decision: String,
     pub reason: String,
     pub detail: String,
+    pub prev_hash: Option<String>,
+    pub entry_hash: Option<String>,
 }
 
 impl AuditEvent {
@@ -44,6 +46,8 @@ impl AuditEvent {
             decision: decision.into(),
             reason: reason.into(),
             detail: detail.into(),
+            prev_hash: None,
+            entry_hash: None,
         }
     }
 
@@ -60,6 +64,41 @@ pub struct AuditRead {
     pub events: Vec<AuditEvent>,
     pub skipped_lines: usize,
     pub valid_lines: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifyIssueKind {
+    Tampered,
+    ChainMismatch,
+    CorruptJson,
+}
+
+impl VerifyIssueKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            VerifyIssueKind::Tampered => "tampered",
+            VerifyIssueKind::ChainMismatch => "chain_mismatch",
+            VerifyIssueKind::CorruptJson => "corrupt_json",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifyIssue {
+    pub line: usize,
+    pub kind: VerifyIssueKind,
+    pub message: String,
+    pub expected: Option<String>,
+    pub actual: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct VerifyReport {
+    pub ok: bool,
+    pub checked_lines: usize,
+    pub hashed_lines: usize,
+    pub legacy_lines: usize,
+    pub issues: Vec<VerifyIssue>,
 }
 
 #[derive(Debug, Clone)]
@@ -156,7 +195,15 @@ impl AuditLog {
             fs::create_dir_all(parent)?;
         }
         let resolved = self.validate_log_location()?;
-        let sanitized = sanitize_event(event);
+        let mut sanitized = sanitize_event(event);
+        // Attach hash chain fields when missing (normal append path).
+        if sanitized.prev_hash.is_none() || sanitized.entry_hash.is_none() {
+            let prev = last_entry_hash_across_rotations(&resolved, self.max_generations)?;
+            let prev = prev.unwrap_or_else(|| GENESIS_PREV_HASH.to_string());
+            let entry_hash = compute_entry_hash(&prev, &sanitized);
+            sanitized.prev_hash = Some(prev);
+            sanitized.entry_hash = Some(entry_hash);
+        }
         let line = encode_event_line(&sanitized);
         if line.bytes().any(|byte| byte == b'\n' || byte == b'\r') {
             return Err(io::Error::new(
@@ -218,6 +265,10 @@ impl AuditLog {
     /// `read_recent_events_with_stats` を処理する。
     pub fn read_recent_events_with_stats(&self, limit: usize) -> io::Result<AuditRead> {
         read_recent_events_with_rotations(&self.path, self.max_generations, limit)
+    }
+
+    pub fn verify(&self) -> io::Result<VerifyReport> {
+        verify_log(&self.path, self.max_generations)
     }
 
     fn validate_log_location(&self) -> io::Result<PathBuf> {
@@ -385,6 +436,175 @@ fn read_single_file(path: &Path) -> io::Result<(Vec<AuditEvent>, usize, usize)> 
     Ok((events, skipped_lines, valid_lines))
 }
 
+pub fn verify_log(path: &Path, max_generations: usize) -> io::Result<VerifyReport> {
+    let mut lines: Vec<(usize, String)> = Vec::new();
+    let mut line_no: usize = 0;
+
+    let push_file =
+        |p: &Path, lines: &mut Vec<(usize, String)>, line_no: &mut usize| -> io::Result<()> {
+            let bytes = match fs::read(p) {
+                Ok(bytes) => bytes,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(err) => return Err(err),
+            };
+            for raw_line in bytes.split(|&byte| byte == b'\n') {
+                let line_bytes = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+                if line_bytes.is_empty() {
+                    // skip truly empty trailing split artifact only when it's the final empty segment? handled by trim check below
+                }
+                let Ok(line) = std::str::from_utf8(line_bytes) else {
+                    *line_no += 1;
+                    lines.push((*line_no, "\u{FFFD}".to_string()));
+                    continue;
+                };
+                if line.trim().is_empty() {
+                    continue;
+                }
+                *line_no += 1;
+                lines.push((*line_no, line.to_string()));
+            }
+            Ok(())
+        };
+
+    if max_generations > 0 {
+        for generation in (1..=max_generations).rev() {
+            if let Some(gp) = rotation_path(path, generation) {
+                push_file(&gp, &mut lines, &mut line_no)?;
+            }
+        }
+    }
+    push_file(path, &mut lines, &mut line_no)?;
+
+    let mut report = VerifyReport {
+        ok: true,
+        checked_lines: lines.len(),
+        hashed_lines: 0,
+        legacy_lines: 0,
+        issues: Vec::new(),
+    };
+    let mut expected_prev = GENESIS_PREV_HASH.to_string();
+
+    for (n, line) in &lines {
+        match parse_event_line(line) {
+            None => {
+                report.ok = false;
+                report.issues.push(VerifyIssue {
+                    line: *n,
+                    kind: VerifyIssueKind::CorruptJson,
+                    message: "破損したJSON行です".to_string(),
+                    expected: None,
+                    actual: Some(truncate_for_report(line, 120)),
+                });
+            }
+            Some(event) => {
+                match (&event.prev_hash, &event.entry_hash) {
+                    (Some(prev), Some(hash)) => {
+                        let is_first_hashed = report.hashed_lines == 0;
+                        report.hashed_lines += 1;
+                        if prev != &expected_prev {
+                            // If the first surviving hashed line doesn't start at genesis,
+                            // older rotated generations were likely truncated by retention.
+                            // Accept as an anchor but still verify the entry's own hash.
+                            let truncated_head =
+                                is_first_hashed && expected_prev == GENESIS_PREV_HASH;
+                            if !truncated_head {
+                                report.ok = false;
+                                report.issues.push(VerifyIssue {
+                                    line: *n,
+                                    kind: VerifyIssueKind::ChainMismatch,
+                                    message: "前のハッシュが一致しません（改ざん・行削除・順序入れ替えの可能性）".to_string(),
+                                    expected: Some(expected_prev.clone()),
+                                    actual: Some(prev.clone()),
+                                });
+                            }
+                        }
+                        let recomputed = compute_entry_hash(prev, &event);
+                        if &recomputed != hash {
+                            report.ok = false;
+                            report.issues.push(VerifyIssue {
+                                line: *n,
+                                kind: VerifyIssueKind::Tampered,
+                                message: "エントリのハッシュが一致しません（内容改ざんの可能性）"
+                                    .to_string(),
+                                expected: Some(recomputed),
+                                actual: Some(hash.clone()),
+                            });
+                        }
+                        // Advance by the stored hash so only the broken link is reported.
+                        expected_prev = hash.clone();
+                    }
+                    _ => {
+                        // Legacy line without hash fields: compatible, does not advance chain.
+                        report.legacy_lines += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(report)
+}
+
+fn truncate_for_report(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max_chars).collect();
+    out.push_str("...");
+    out
+}
+
+fn read_single_file_raw_lines(path: &Path) -> io::Result<Vec<String>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err),
+    };
+    let mut lines = Vec::new();
+    for raw_line in bytes.split(|&byte| byte == b'\n') {
+        let line_bytes = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        let Ok(line) = std::str::from_utf8(line_bytes) else {
+            // Keep a marker for corrupted non-utf8 lines as a lossy placeholder; verify handles via parse failure.
+            lines.push(String::from("\u{0000}"));
+            continue;
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        lines.push(line.to_string());
+    }
+    Ok(lines)
+}
+
+fn last_entry_hash_across_rotations(
+    path: &Path,
+    max_generations: usize,
+) -> io::Result<Option<String>> {
+    let mut last: Option<String> = None;
+    if max_generations > 0 {
+        for generation in (1..=max_generations).rev() {
+            let Some(generation_path) = rotation_path(path, generation) else {
+                continue;
+            };
+            for line in read_single_file_raw_lines(&generation_path)? {
+                if let Some(event) = parse_event_line(&line) {
+                    if let Some(hash) = event.entry_hash {
+                        last = Some(hash);
+                    }
+                }
+            }
+        }
+    }
+    for line in read_single_file_raw_lines(path)? {
+        if let Some(event) = parse_event_line(&line) {
+            if let Some(hash) = event.entry_hash {
+                last = Some(hash);
+            }
+        }
+    }
+    Ok(last)
+}
+
 fn sanitize_event(event: &AuditEvent) -> AuditEvent {
     AuditEvent {
         ts_unix: event.ts_unix,
@@ -393,10 +613,12 @@ fn sanitize_event(event: &AuditEvent) -> AuditEvent {
         decision: escape_hatch::redact_diagnostic_log(&event.decision),
         reason: escape_hatch::redact_diagnostic_log(&event.reason),
         detail: escape_hatch::redact_diagnostic_log(&event.detail),
+        prev_hash: event.prev_hash.clone(),
+        entry_hash: event.entry_hash.clone(),
     }
 }
 
-fn encode_event_line(event: &AuditEvent) -> String {
+fn encode_event_payload_v1(event: &AuditEvent) -> String {
     format!(
         r#"{{"ts_unix":{},"event_kind":{},"action":{},"decision":{},"reason":{},"detail":{}}}"#,
         event.ts_unix,
@@ -406,6 +628,32 @@ fn encode_event_line(event: &AuditEvent) -> String {
         json_string(&event.reason),
         json_string(&event.detail)
     )
+}
+
+fn compute_entry_hash(prev_hash: &str, event: &AuditEvent) -> String {
+    let payload = encode_event_payload_v1(event);
+    let mut material = String::with_capacity(prev_hash.len() + payload.len());
+    material.push_str(prev_hash);
+    material.push_str(&payload);
+    sha256_hex(material.as_bytes())
+}
+
+fn encode_event_line(event: &AuditEvent) -> String {
+    if let (Some(prev), Some(hash)) = (&event.prev_hash, &event.entry_hash) {
+        format!(
+            r#"{{"ts_unix":{},"event_kind":{},"action":{},"decision":{},"reason":{},"detail":{},"prev_hash":{},"entry_hash":{}}}"#,
+            event.ts_unix,
+            json_string(&event.event_kind),
+            json_string(&event.action),
+            json_string(&event.decision),
+            json_string(&event.reason),
+            json_string(&event.detail),
+            json_string(prev),
+            json_string(hash)
+        )
+    } else {
+        encode_event_payload_v1(event)
+    }
 }
 
 fn rotate_if_needed(
@@ -598,6 +846,8 @@ impl EventParser<'_> {
         let mut decision = None;
         let mut reason = None;
         let mut detail = None;
+        let mut prev_hash = None;
+        let mut entry_hash = None;
         self.skip_whitespace();
         if self.peek() == Some(b'}') {
             return None;
@@ -648,6 +898,18 @@ impl EventParser<'_> {
                     }
                     detail = Some(self.parse_string()?);
                 }
+                "prev_hash" => {
+                    if prev_hash.is_some() {
+                        return None;
+                    }
+                    prev_hash = Some(self.parse_string()?);
+                }
+                "entry_hash" => {
+                    if entry_hash.is_some() {
+                        return None;
+                    }
+                    entry_hash = Some(self.parse_string()?);
+                }
                 _ => return None,
             }
             self.skip_whitespace();
@@ -673,6 +935,8 @@ impl EventParser<'_> {
             decision: decision?,
             reason: reason?,
             detail: detail?,
+            prev_hash,
+            entry_hash,
         })
     }
 
@@ -775,6 +1039,128 @@ impl EventParser<'_> {
         self.pos += 4;
         Some(code)
     }
+}
+
+pub const GENESIS_PREV_HASH: &str = "00000000000000000000000000000000\
+00000000000000000000000000000000";
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = sha256(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{:02x}", b);
+    }
+    out
+}
+
+fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    // Pre-processing: padding
+    let mut msg = data.to_vec();
+    let bit_len: u64 = (data.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0x00);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    // Process each 512-bit chunk
+    let mut offset = 0usize;
+    while offset < msg.len() {
+        let mut w = [0u32; 64];
+        let mut i = 0usize;
+        while i < 16 {
+            let j = offset + i * 4;
+            w[i] = ((msg[j] as u32) << 24)
+                | ((msg[j + 1] as u32) << 16)
+                | ((msg[j + 2] as u32) << 8)
+                | (msg[j + 3] as u32);
+            i += 1;
+        }
+        while i < 64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+            i += 1;
+        }
+
+        let mut a = h[0];
+        let mut b = h[1];
+        let mut c = h[2];
+        let mut d = h[3];
+        let mut e = h[4];
+        let mut f = h[5];
+        let mut g = h[6];
+        let mut hh = h[7];
+
+        let mut t = 0usize;
+        while t < 64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[t])
+                .wrapping_add(w[t]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+            t += 1;
+        }
+
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+
+        offset += 64;
+    }
+
+    let mut out = [0u8; 32];
+    let mut idx = 0usize;
+    while idx < 8 {
+        let bytes = h[idx].to_be_bytes();
+        let base = idx * 4;
+        out[base] = bytes[0];
+        out[base + 1] = bytes[1];
+        out[base + 2] = bytes[2];
+        out[base + 3] = bytes[3];
+        idx += 1;
+    }
+    out
 }
 
 fn current_unix_secs() -> u64 {
@@ -1061,7 +1447,7 @@ mod tests {
     fn rotates_at_size_limit_and_keeps_configured_generations() {
         let layout = AuditTestLayout::new();
         let ws = layout.workspace();
-        let log = AuditLog::new(&ws).with_limits(360, 2);
+        let log = AuditLog::new(&ws).with_limits(900, 2);
         for index in 0..12 {
             let event = AuditEvent::new(
                 "snapshot",
@@ -1084,12 +1470,12 @@ mod tests {
         assert!(!gen3.exists());
         for path in [base, gen1.as_path(), gen2.as_path()] {
             let size = fs::metadata(path).unwrap().len();
-            assert!(size <= 360, "path={path:?} size={size}");
+            assert!(size <= 900, "path={path:?} size={size}");
         }
 
         let all = read_recent_events_with_rotations(base, 2, 1000).unwrap();
         assert!(
-            (6..=10).contains(&all.events.len()),
+            (4..=10).contains(&all.events.len()),
             "retained={}",
             all.events.len()
         );
@@ -1243,12 +1629,271 @@ mod tests {
             .with_timestamp(1234);
         log.append(&event).unwrap();
         let read = log.read_recent_events(1).unwrap();
-        assert_eq!(read, vec![event]);
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].ts_unix, 1234);
+        assert_eq!(read[0].event_kind, "inspect");
+        assert_eq!(read[0].action, "操作メモ");
+        assert_eq!(read[0].decision, "approved");
+        assert_eq!(read[0].reason, "理由");
+        assert_eq!(read[0].detail, "詳細 🚀");
+        assert_eq!(read[0].prev_hash.as_deref(), Some(GENESIS_PREV_HASH));
+        assert!(read[0].entry_hash.as_deref().is_some_and(|h| h.len() == 64));
 
         let manual = "{\"ts_unix\":5,\"event_kind\":\"inspect\",\"action\":\"\\u3042\",\"decision\":\"approved\",\"reason\":\"\",\"detail\":\"\"}\n";
         fs::write(log.path(), manual).unwrap();
         let read = log.read_recent_events(1).unwrap();
         assert_eq!(read[0].action, "あ");
+        assert!(read[0].prev_hash.is_none());
+        assert!(read[0].entry_hash.is_none());
+    }
+
+    #[test]
+    fn sha256_known_vectors() {
+        // FIPS 180-4 / NIST vectors
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb924\
+27ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223\
+b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    #[test]
+    fn hash_chain_verify_ok_for_appended_events() {
+        let layout = AuditTestLayout::new();
+        let ws = layout.workspace();
+        let log = AuditLog::new(&ws);
+        for i in 0..5 {
+            log.record("inspect", &format!("act-{i}"), "approved", "r", "d")
+                .unwrap();
+        }
+        let report = log.verify().unwrap();
+        assert!(report.ok, "issues={:?}", report.issues);
+        assert_eq!(report.hashed_lines, 5);
+        assert_eq!(report.legacy_lines, 0);
+        assert!(report.issues.is_empty());
+    }
+
+    #[test]
+    fn verify_detects_one_char_tamper() {
+        let layout = AuditTestLayout::new();
+        let ws = layout.workspace();
+        let log = AuditLog::new(&ws);
+        for i in 0..3 {
+            log.record(
+                "inspect",
+                &format!("act-{i}"),
+                "approved",
+                "reason",
+                "detail",
+            )
+            .unwrap();
+        }
+        let path = log.path().to_path_buf();
+        let mut raw = fs::read_to_string(&path).unwrap();
+        // Tamper one character in the second line's action field.
+        raw = raw.replacen("act-1", "act-2", 1);
+        fs::write(&path, raw).unwrap();
+
+        let report = verify_log(&path, DEFAULT_MAX_GENERATIONS).unwrap();
+        assert!(!report.ok);
+        assert!(report
+            .issues
+            .iter()
+            .any(|i| i.kind == VerifyIssueKind::Tampered));
+        let tampered = report
+            .issues
+            .iter()
+            .find(|i| i.kind == VerifyIssueKind::Tampered)
+            .unwrap();
+        assert_eq!(tampered.line, 2);
+        assert!(tampered.expected.is_some());
+        assert!(tampered.actual.is_some());
+        assert_ne!(tampered.expected, tampered.actual);
+    }
+
+    #[test]
+    fn verify_detects_deleted_line() {
+        let layout = AuditTestLayout::new();
+        let ws = layout.workspace();
+        let log = AuditLog::new(&ws);
+        for i in 0..4 {
+            log.record("inspect", &format!("act-{i}"), "approved", "r", "d")
+                .unwrap();
+        }
+        let path = log.path().to_path_buf();
+        let raw = fs::read_to_string(&path).unwrap();
+        let mut lines: Vec<&str> = raw.lines().collect();
+        // Delete the 2nd line (index 1).
+        lines.remove(1);
+        let mut out = lines.join("\n");
+        out.push('\n');
+        fs::write(&path, out).unwrap();
+
+        let report = verify_log(&path, DEFAULT_MAX_GENERATIONS).unwrap();
+        assert!(!report.ok);
+        // The line that followed the deleted one now has a prev_hash mismatch.
+        assert!(report
+            .issues
+            .iter()
+            .any(|i| i.kind == VerifyIssueKind::ChainMismatch));
+        let mm = report
+            .issues
+            .iter()
+            .find(|i| i.kind == VerifyIssueKind::ChainMismatch)
+            .unwrap();
+        assert_eq!(mm.line, 2); // former 3rd line is now line 2
+        assert!(mm.expected.is_some());
+        assert!(mm.actual.is_some());
+    }
+
+    #[test]
+    fn verify_detects_reordered_lines() {
+        let layout = AuditTestLayout::new();
+        let ws = layout.workspace();
+        let log = AuditLog::new(&ws);
+        for i in 0..3 {
+            log.record("inspect", &format!("act-{i}"), "approved", "r", "d")
+                .unwrap();
+        }
+        let path = log.path().to_path_buf();
+        let raw = fs::read_to_string(&path).unwrap();
+        let mut lines: Vec<&str> = raw.lines().collect();
+        lines.swap(0, 1);
+        let mut out = lines.join("\n");
+        out.push('\n');
+        fs::write(&path, out).unwrap();
+
+        let report = verify_log(&path, DEFAULT_MAX_GENERATIONS).unwrap();
+        assert!(!report.ok);
+        assert!(report.issues.iter().any(
+            |i| i.kind == VerifyIssueKind::ChainMismatch || i.kind == VerifyIssueKind::Tampered
+        ));
+    }
+
+    #[test]
+    fn append_inherits_last_entry_hash() {
+        let layout = AuditTestLayout::new();
+        let ws = layout.workspace();
+        let log = AuditLog::new(&ws);
+        log.record("inspect", "first", "approved", "r", "d")
+            .unwrap();
+        log.record("inspect", "second", "approved", "r", "d")
+            .unwrap();
+
+        let events = log.read_recent_events(10).unwrap();
+        assert_eq!(events.len(), 2);
+        let first = &events[0];
+        let second = &events[1];
+        assert_eq!(first.prev_hash.as_deref(), Some(GENESIS_PREV_HASH));
+        assert!(first.entry_hash.is_some());
+        assert_eq!(second.prev_hash.as_deref(), first.entry_hash.as_deref());
+        let recomputed = compute_entry_hash(second.prev_hash.as_deref().unwrap(), second);
+        assert_eq!(Some(recomputed), second.entry_hash.clone());
+    }
+
+    #[test]
+    fn verify_reports_legacy_lines_and_accepts_mixed_log() {
+        let layout = AuditTestLayout::new();
+        let ws = layout.workspace();
+        let log = AuditLog::new(&ws);
+        // Write a legacy (no-hash) line manually.
+        let legacy = "{\"ts_unix\":1,\"event_kind\":\"inspect\",\"action\":\"old\",\"decision\":\"approved\",\"reason\":\"r\",\"detail\":\"d\"}\n";
+        fs::create_dir_all(log.path().parent().unwrap()).unwrap();
+        fs::write(log.path(), legacy).unwrap();
+
+        // Append new hashed events; they should chain from genesis (no previous hashed entry).
+        log.record("inspect", "new1", "approved", "r", "d").unwrap();
+        log.record("inspect", "new2", "approved", "r", "d").unwrap();
+
+        let report = log.verify().unwrap();
+        assert!(report.ok, "issues={:?}", report.issues);
+        assert_eq!(report.legacy_lines, 1);
+        assert_eq!(report.hashed_lines, 2);
+        assert!(report.issues.is_empty());
+
+        // Also confirm the new entries chain from genesis (legacy didn't advance chain).
+        let events = log.read_recent_events(10).unwrap();
+        assert_eq!(events[1].prev_hash.as_deref(), Some(GENESIS_PREV_HASH));
+    }
+
+    #[test]
+    fn verify_detects_corrupt_json_line() {
+        let layout = AuditTestLayout::new();
+        let ws = layout.workspace();
+        let log = AuditLog::new(&ws);
+        log.record("inspect", "ok1", "approved", "r", "d").unwrap();
+        log.record("inspect", "ok2", "approved", "r", "d").unwrap();
+
+        let path = log.path().to_path_buf();
+        let mut raw = fs::read_to_string(&path).unwrap();
+        raw.push_str("{this is not json\n");
+        fs::write(&path, raw).unwrap();
+
+        let report = verify_log(&path, DEFAULT_MAX_GENERATIONS).unwrap();
+        assert!(!report.ok);
+        assert!(report
+            .issues
+            .iter()
+            .any(|i| i.kind == VerifyIssueKind::CorruptJson));
+        let corrupt = report
+            .issues
+            .iter()
+            .find(|i| i.kind == VerifyIssueKind::CorruptJson)
+            .unwrap();
+        assert_eq!(corrupt.line, 3);
+    }
+
+    #[test]
+    fn verify_works_across_rotation_boundary() {
+        let layout = AuditTestLayout::new();
+        let ws = layout.workspace();
+        // Small limit to force rotation; generous generations to keep the full chain.
+        let log = AuditLog::new(&ws).with_limits(500, 10);
+        for i in 0..10 {
+            log.record(
+                "inspect",
+                &format!("act-{i}"),
+                "approved",
+                "reason",
+                "detail",
+            )
+            .unwrap();
+        }
+        // Ensure rotation actually happened.
+        assert!(rotation_path(log.path(), 1).unwrap().exists());
+
+        let report = log.verify().unwrap();
+        assert!(report.ok, "issues={:?}", report.issues);
+        assert_eq!(report.hashed_lines, 10);
+        assert_eq!(report.legacy_lines, 0);
+        assert!(report.issues.is_empty());
+    }
+
+    #[test]
+    fn verify_legacy_only_log_is_ok() {
+        let layout = AuditTestLayout::new();
+        let ws = layout.workspace();
+        let log = AuditLog::new(&ws);
+        let legacy = concat!(
+            "{\"ts_unix\":1,\"event_kind\":\"inspect\",\"action\":\"a\",\"decision\":\"approved\",\"reason\":\"r\",\"detail\":\"d\"}\n",
+            "{\"ts_unix\":2,\"event_kind\":\"inspect\",\"action\":\"b\",\"decision\":\"approved\",\"reason\":\"r\",\"detail\":\"d\"}\n"
+        );
+        fs::create_dir_all(log.path().parent().unwrap()).unwrap();
+        fs::write(log.path(), legacy).unwrap();
+
+        let report = log.verify().unwrap();
+        assert!(report.ok);
+        assert_eq!(report.legacy_lines, 2);
+        assert_eq!(report.hashed_lines, 0);
     }
 
     #[test]
@@ -1333,6 +1978,8 @@ mod tests {
             decision: "deny".to_string(),
             reason: "+cmd".to_string(),
             detail: "token=sk-proj-1234567890abcdef".to_string(),
+            prev_hash: None,
+            entry_hash: None,
         }];
         let csv = export_csv(&events);
         let mut lines = csv.lines();
