@@ -479,8 +479,9 @@ fn execute_with_timeout(
         }
         if Instant::now() >= deadline {
             timed_out = true;
-            kill_child_tree(&mut child);
-            // kill 後に必ず回収してゾンビ化を防ぐ。
+            // タイムアウト時はプロセスグループごと終了し、回収まで行う。
+            terminate_child_tree(&mut child, Duration::from_millis(200));
+            // terminate 後に必ず回収してゾンビ化を防ぐ。
             let status = child.wait()?;
             break Some(status);
         }
@@ -500,16 +501,51 @@ fn execute_with_timeout(
     })
 }
 
-fn kill_child_tree(child: &mut std::process::Child) {
-    let _ = child.kill();
+/// タイムアウト/強制終了時に子プロセスツリーを安全に終了・回収する。
+///
+/// Unix では子プロセスを専用プロセスグループで起動している前提で、
+/// まずグループへ `SIGTERM` を送り短い猶予時間だけ回収を待つ。
+/// その後グループへ `SIGKILL` を送り、最後に直接の子ハンドルも kill する。
+/// これにより孫プロセスが残る可能性を最小化する（best-effort、std のみ）。
+///
+/// 非 Unix では直接の子プロセス kill のみ行う（安全なコンパイル用フォールバック）。
+fn terminate_child_tree(child: &mut std::process::Child, grace: Duration) {
     #[cfg(unix)]
     {
         let pid = child.id();
-        // 子プロセスが作った孫プロセスも確実に止める（process group）。
-        let _ = Command::new("kill")
-            .args(["-KILL", &format!("-{}", pid)])
-            .status();
+        // まずプロセスグループ全体へ穏当な終了要求を送る（孫プロセスも対象）。
+        signal_process_group(pid, "-TERM");
+        let grace_deadline = Instant::now() + grace;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) => {}
+                Err(_) => break,
+            }
+            if Instant::now() >= grace_deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        // まだ残っていればプロセスグループ全体を強制終了する。
+        signal_process_group(pid, "-KILL");
     }
+    let _ = child.kill();
+    #[cfg(not(unix))]
+    {
+        let _ = grace;
+    }
+}
+
+#[cfg(unix)]
+fn signal_process_group(pid: u32, signal: &str) {
+    // 負の PID はプロセスグループ宛て。外部コマンド失敗は best-effort で無視する。
+    let _ = Command::new("kill")
+        .args([signal, &format!("-{pid}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 type ReaderResult = io::Result<(Vec<u8>, bool)>;
@@ -842,5 +878,98 @@ mod tests {
         assert_eq!(report.outcome, RunOutcome::Denied);
         assert!(report.budget_blocked);
         assert!(!ws.join("ran.txt").exists());
+    }
+
+    #[test]
+    fn normal_exit_completes_and_cleans_up() {
+        let temp = TempDir::new("normal");
+        let ws = temp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let budget_path = budget_file(&temp);
+        let mut budget = BudgetGuard::load_or_new(&budget_path, 10, 1000);
+
+        let request = RunRequest::new(vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "printf 'ok' > out.txt".to_string(),
+        ])
+        .with_workspace(&ws)
+        .with_timeout(Duration::from_secs(5));
+
+        let report = run_governed(&request, &mut budget).expect("run");
+        assert_eq!(report.outcome, RunOutcome::Completed);
+        assert_eq!(report.exit_code, Some(0));
+        assert!(!report.timed_out);
+        assert!(report.inspection_passed);
+        assert_eq!(fs::read_to_string(ws.join("out.txt")).unwrap(), "ok");
+        assert_eq!(budget.runs_used(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeout_terminates_descendant_process_group() {
+        use std::process::{Command, Stdio};
+        use std::thread;
+
+        let temp = TempDir::new("timeout-tree");
+        let ws = temp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let pid_file = ws.join("grandchild.pid");
+        let budget_path = budget_file(&temp);
+        let mut budget = BudgetGuard::load_or_new(&budget_path, 10, 1000);
+
+        // 子プロセスが孫プロセス(sleep)をバックグラウンド起動してから自身も待機する。
+        // タイムアウト時はプロセスグループ全体が終了し、孫プロセスが残らないことを確認する。
+        let script = format!("sleep 30 & echo $! > '{}'; wait", pid_file.display());
+        let request = RunRequest::new(vec!["/bin/sh".to_string(), "-c".to_string(), script])
+            .with_workspace(&ws)
+            .with_timeout(Duration::from_millis(300));
+
+        let started = Instant::now();
+        let report = run_governed(&request, &mut budget).expect("run");
+        let elapsed = started.elapsed();
+        assert_eq!(report.outcome, RunOutcome::TimedOut);
+        assert!(report.timed_out);
+        assert!(!report.inspection_passed);
+        assert!(elapsed < Duration::from_secs(5));
+        assert_eq!(budget.runs_used(), 0);
+
+        // 孫プロセスの PID が記録されるまで短く待つ。
+        let mut grandchild_pid = String::new();
+        for _ in 0..50 {
+            if let Ok(content) = fs::read_to_string(&pid_file) {
+                let trimmed = content.trim().to_string();
+                if !trimmed.is_empty() {
+                    grandchild_pid = trimmed;
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !grandchild_pid.is_empty(),
+            "grandchild pid file should be written"
+        );
+
+        // プロセスグループ終了が伝搬する猶予を与えてから生存確認する。
+        let mut alive = true;
+        for _ in 0..30 {
+            let status = Command::new("kill")
+                .args(["-0", grandchild_pid.trim()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .expect("kill -0");
+            if !status.success() {
+                alive = false;
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            !alive,
+            "grandchild process should not survive timeout cleanup: pid={grandchild_pid}"
+        );
     }
 }
