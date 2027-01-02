@@ -15,6 +15,8 @@
 pub mod audit;
 /// 日次予算（実行回数/変更行数）の管理。
 pub mod budget;
+/// シェル補完スクリプト（bash / zsh / fish）の生成。
+pub mod completions;
 /// 設定ファイルの読込・保存・初期化・診断。
 pub mod config;
 /// ウォッチドッグと復旧フローの状態機械。
