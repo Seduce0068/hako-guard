@@ -322,6 +322,11 @@ fn main() {
                 process::exit(code);
             }
         }
+        "completions" => {
+            if let Err(code) = cmd_completions(&args[2..]) {
+                process::exit(code);
+            }
+        }
         "help" | "--help" | "-h" => print_usage(),
         _ => {
             let cmd = args[1].as_str();
@@ -332,6 +337,21 @@ fn main() {
         }
     }
 }
+fn cmd_completions(args: &[String]) -> Result<(), i32> {
+    let shell = args.first().map(String::as_str).unwrap_or("");
+    match hako_guard::completions::render(shell) {
+        Ok(script) => {
+            print!("{}", script);
+            Ok(())
+        }
+        Err(msg) => {
+            eprintln!("{msg}");
+            eprintln!("使い方: hako-guard completions <bash|zsh|fish>");
+            Err(2)
+        }
+    }
+}
+
 fn cmd_run(args: &[String]) -> Result<(), i32> {
     let mut workspace: Option<PathBuf> = None;
     let mut timeout_secs: u64 = runner::DEFAULT_TIMEOUT_SECS;
@@ -1522,6 +1542,7 @@ fn print_usage() {
     println!("  hako-guard support-bundle [--workspace <DIR>] [--out <FILE>]  # 診断情報を秘密マスクして出力");
     println!("  hako-guard init [--dir <PATH>] [--force]");
     println!("  hako-guard doctor [--dir <PATH>]");
+    println!("  hako-guard completions <bash|zsh|fish>         # シェル補完スクリプトを出力");
     println!();
     println!("ヒント:");
     println!("  - まず `status` で状態を確認し、問題があれば `undo` で直前の状態に戻せます。");
