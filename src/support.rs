@@ -245,7 +245,144 @@ fn redact_kv_secrets(text: &str) -> String {
     out = redact_json_string_field(&out, "apikey");
     out = redact_json_string_field(&out, "secret");
     out = redact_json_string_field(&out, "authorization");
+    out = redact_json_string_field(&out, "private_key");
+    out = redact_json_string_field(&out, "access_key");
+    out = redact_json_string_field(&out, "secret_access_key");
+    out = redact_env_style_secrets(&out);
     out
+}
+
+/// `KEY=` / `TOKEN=` / `SECRET=` / `PASSWORD=` / `CREDENTIAL=` 形式の値を線形時間でマスクする。
+/// 短い値・プレースホルダは誤検知抑制のため残す。
+fn redact_env_style_secrets(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        // find '='
+        let Some(eq_rel) = bytes[i..].iter().position(|&b| b == b'=') else {
+            out.push_str(&text[i..]);
+            break;
+        };
+        let eq = i + eq_rel;
+        // extract identifier before '='
+        let mut start = eq;
+        while start > i && is_ident_byte(bytes[start - 1]) {
+            start -= 1;
+        }
+        let ident = &text[start..eq];
+        let is_sensitive_name = !ident.is_empty()
+            && (contains_ascii_case_insensitive(ident, "KEY")
+                || contains_ascii_case_insensitive(ident, "TOKEN")
+                || contains_ascii_case_insensitive(ident, "SECRET")
+                || contains_ascii_case_insensitive(ident, "PASSWORD")
+                || contains_ascii_case_insensitive(ident, "CREDENTIAL")
+                || contains_ascii_case_insensitive(ident, "AUTH"));
+        if !is_sensitive_name {
+            out.push_str(&text[i..eq + 1]);
+            i = eq + 1;
+            continue;
+        }
+        // ensure ident is at token boundary (start of line or non-ident)
+        let boundary_ok = start == i || !is_ident_byte(bytes[start - 1]);
+        if !boundary_ok {
+            out.push_str(&text[i..eq + 1]);
+            i = eq + 1;
+            continue;
+        }
+        out.push_str(&text[i..eq + 1]);
+        let mut j = eq + 1;
+        // optional quote
+        let quote = if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+            let q = bytes[j];
+            out.push(q as char);
+            j += 1;
+            Some(q)
+        } else {
+            None
+        };
+        let val_start = j;
+        while j < bytes.len() {
+            let b = bytes[j];
+            let end = match quote {
+                Some(q) => b == q || b == b'\n' || b == b'\r',
+                None => matches!(
+                    b,
+                    b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\'' | b',' | b')' | b']' | b'}' | b';'
+                ),
+            };
+            if end {
+                break;
+            }
+            j += 1;
+        }
+        let value = &text[val_start..j];
+        if should_redact_secret_value(value) {
+            out.push_str("[REDACTED]");
+        } else {
+            out.push_str(value);
+        }
+        i = j;
+    }
+    out
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn contains_ascii_case_insensitive(haystack: &str, needle_upper: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_upper.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| {
+        w.iter()
+            .zip(n.iter())
+            .all(|(&a, &b)| a.to_ascii_uppercase() == b)
+    })
+}
+
+fn should_redact_secret_value(value: &str) -> bool {
+    let v = value.trim();
+    if v.is_empty() {
+        return false;
+    }
+    if v.len() <= 8 {
+        return false;
+    } // 短い値は誤検知抑制
+    let lower = v.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "dummy"
+            | "example"
+            | "changeme"
+            | "change_me"
+            | "placeholder"
+            | "test"
+            | "testing"
+            | "null"
+            | "none"
+            | "false"
+            | "true"
+            | "redacted"
+            | "[redacted]"
+    ) {
+        return false;
+    }
+    if (v.starts_with('<') && v.ends_with('>'))
+        || (v.starts_with("${") && v.ends_with('}'))
+        || (v.starts_with("$(") && v.ends_with(')'))
+    {
+        return false;
+    }
+    // 誤検知抑制: 通常の git/SHA ハッシュ（純hex 32/40/64桁）はマスクしない
+    let is_pure_hex = v.bytes().all(|b| b.is_ascii_hexdigit());
+    if is_pure_hex && matches!(v.len(), 32 | 40 | 64) {
+        return false;
+    }
+    v.len() >= 12
 }
 
 fn redact_after_prefix_case_insensitive(text: &str, prefix: &str, rest_of_line: bool) -> String {
@@ -424,6 +561,7 @@ fn redact_known_tokens(text: &str) -> String {
         "ghs_",
         "ghr_",
         "github_pat_",
+        "glpat-",
         "xoxb-",
         "xoxp-",
         "xoxa-",
@@ -827,5 +965,70 @@ mod tests {
             assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
             assert_eq!(fs::read_to_string(&target).unwrap(), "old");
         }
+    }
+
+    #[test]
+    fn redacts_major_token_formats_and_auth_headers() {
+        let fake_stripe = format!("{}{}", "sk_live_", "1234567890abcdefghijklmn");
+        let fake_aws = format!("{}{}", "AKIA", "1234567890ABCDEF");
+        let fake_aws_session = format!("{}{}", "ASIA", "TESTACCESSKEY123");
+        let fake_gh_pat = format!(
+            "{}{}",
+            "github_pat_", "11AABBCCDDEEFFGGHHIIJJKKLLMMNNOOPPQQRRSSTTUUVVWWXXYYZZ1234567890abcd"
+        );
+        let fake_glpat = format!("{}{}", "glpat-", "ABCDEFGHIJKLMNOPQRST");
+        let input = format!(
+            "{fake_gh_pat}\n{fake_aws}\n{fake_aws_session}\nAuthorization: Bearer super-secret-bearer-value\nBasic dXNlcjpzdXBlci1zZWNyZXQ=\napi_key={fake_stripe}\nAWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n{fake_glpat}\n"
+        );
+        let out = redact_text(&input, None);
+        assert!(!out.contains(&fake_gh_pat));
+        assert!(!out.contains(&fake_aws));
+        assert!(!out.contains(&fake_aws_session));
+        assert!(!out.contains("super-secret-bearer-value"));
+        assert!(!out.contains("dXNlcjpzdXBlci1zZWNyZXQ="));
+        assert!(!out.contains(&fake_stripe));
+        assert!(!out.contains("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"));
+        assert!(!out.contains(&fake_glpat));
+        assert!(out.contains("[REDACTED"));
+    }
+
+    #[test]
+    fn redacts_env_style_secrets_but_keeps_short_and_hash_values() {
+        let sha = "0123456789abcdef0123456789abcdef01234567"; // 40-hex git hash
+        let sha256 = "a".repeat(64);
+        let input = format!(
+            "GITHUB_TOKEN=ghs_1234567890abcdefghijklmn\nMY_SECRET=supersecretvalue12345\nPASSWORD=hunter2\nTOKEN=short\nCOMMIT_SHA={sha}\nDIGEST={sha256}\nNORMAL_KEY=example\n",
+        );
+        let out = redact_text(&input, None);
+        assert!(!out.contains("supersecretvalue12345"));
+        // short/sample should be preserved (false-positive suppression)
+        assert!(out.contains("PASSWORD=hunter2"));
+        assert!(out.contains("TOKEN=short"));
+        assert!(out.contains("NORMAL_KEY=example"));
+        assert!(out.contains(&format!("COMMIT_SHA={sha}")));
+        assert!(out.contains(&format!("DIGEST={sha256}")));
+    }
+
+    #[test]
+    fn redaction_is_utf8_safe_and_linear_on_large_input() {
+        let mut s = String::new();
+        // UTF-8 boundary cases around markers
+        for i in 0..2000 {
+            s.push_str("日本語テスト");
+            s.push_str(&format!(" key{i}=value{i} "));
+            s.push_str("Bearer abcdefghijklmnop ");
+            s.push_str("ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456 ");
+            s.push_str("/home/alice/path ");
+        }
+        // large but bounded; should complete without panic
+        let out = redact_text(&s, Some("/home/alice"));
+        assert!(!out.contains("ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456"));
+        assert!(!out.contains("/home/alice/path"));
+        assert!(out.contains("日本語テスト"));
+        // no panic on odd UTF-8 adjacent slicing patterns
+        let tricky = "値=あいうえおTOKEN=supersecretvalue12345 終".to_string();
+        let out2 = redact_text(&tricky, None);
+        assert!(!out2.contains("supersecretvalue12345"));
+        assert!(out2.contains("あいうえお"));
     }
 }
